@@ -110,6 +110,8 @@ class Pump:
 
 
 if __name__ == "__main__":
+    from gpio_cli import exit_keeping_pins
+
     parser = argparse.ArgumentParser(description="Control a pump.")
     parser.add_argument("--on", action="store_true", help="Turn the pump on.")
     parser.add_argument("--off", action="store_true", help="Turn the pump off.")
@@ -140,3 +142,5 @@ if __name__ == "__main__":
         pump.set_speed(args.speed)
     else:
         print("No action specified. Use --on, --off, or --speed.")
+
+    exit_keeping_pins()

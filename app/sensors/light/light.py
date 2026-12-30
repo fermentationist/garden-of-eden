@@ -31,12 +31,18 @@ class GPIOController:
 
 
 class Light:
-    def __init__(self, pin=config.LIGHT_PIN, frequency=config.LIGHT_FREQUENCY, pin_factory=None):
+    def __init__(
+        self,
+        pin=config.LIGHT_PIN,
+        frequency=config.LIGHT_FREQUENCY,
+        pin_factory=None,
+        initial_value=0,
+    ):
         # pigpiod is running on port 8888
         # Note: for docker: PiGPIOFactory(host='pigpiod', port=8888)
         self.pin = pin
         self.pin_factory = pin_factory if pin_factory else PiGPIOFactory()
-        self.led = PWMLED(self.pin, pin_factory=self.pin_factory)
+        self.led = PWMLED(self.pin, pin_factory=self.pin_factory, initial_value=initial_value)
         self.gpio = GPIOController(pin, pin_factory)
         self.set_frequency(frequency)
 
@@ -130,6 +136,8 @@ def ramp_to(light, target, minutes):
 
 
 if __name__ == "__main__":
+    from gpio_cli import current_level, exit_keeping_pins
+
     parser = argparse.ArgumentParser(description="Control an IoT light.")
     parser.add_argument("--on", action="store_true", help="Turn the light on.")
     parser.add_argument("--off", action="store_true", help="Turn the light off.")
@@ -145,7 +153,8 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    light = Light()  # pins/frequency from config
+    # Start from the level already being driven, so fades don't jump to 0 first.
+    light = Light(initial_value=current_level(config.LIGHT_PIN))
 
     if args.ramp_minutes and args.brightness is not None:
         ramp_to(light, args.brightness, args.ramp_minutes)
@@ -160,3 +169,5 @@ if __name__ == "__main__":
         light.set_brightness(args.brightness)
     else:
         logging.info("No action specified. Use --on, --off, or --brightness.")
+
+    exit_keeping_pins()
