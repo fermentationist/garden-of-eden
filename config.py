@@ -137,6 +137,19 @@ LOWER_CAMERA_DEVICE = os.getenv("LOWER_CAMERA_DEVICE", "/dev/video2")
 UPPER_IMAGE_PATH = os.getenv("UPPER_IMAGE_PATH", "/tmp/upper_camera.jpg")
 LOWER_IMAGE_PATH = os.getenv("LOWER_IMAGE_PATH", "/tmp/lower_camera.jpg")
 CAMERA_RESOLUTION = os.getenv("CAMERA_RESOLUTION", "640x480")
+# Frames to discard before saving. UVC auto-exposure needs ~1 s to settle after
+# the device opens: with 2 frames, consecutive shots ranged from black (mean 1)
+# to washed out (180); with 30 they were steady (136-143).
+CAMERA_SKIP_FRAMES = _get_int("CAMERA_SKIP_FRAMES", 30)
+# Optional fswebcam palette, e.g. MJPEG (fast at high resolutions on these cameras).
+CAMERA_PALETTE = os.getenv("CAMERA_PALETTE", "")
+# Optional fixed exposure/white balance, applied with v4l2-ctl before every capture
+# so photos are comparable (time-lapses, plant-health colour analysis). Unset =
+# leave the camera on auto. CAMERA_EXPOSURE is exposure_time_absolute (100 us
+# units; 50 gave mean brightness ~140 under the grow light at 70%).
+CAMERA_EXPOSURE = os.getenv("CAMERA_EXPOSURE", "")
+CAMERA_GAIN = os.getenv("CAMERA_GAIN", "")
+CAMERA_WB_TEMP = os.getenv("CAMERA_WB_TEMP", "")
 IMAGE_INTERVAL_SECONDS = _get_int("IMAGE_INTERVAL_SECONDS", 3600)
 
 # Timelapse: archive a timestamped frame on each capture, capped at MAX_FRAMES,
