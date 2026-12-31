@@ -60,14 +60,16 @@ def get_calibration():
 
 @distance_blueprint.route("/calibration", methods=["POST"])
 def set_calibration():
-    """{"points": [{"cm": n, "gallons": n}, ...], "low_gallons": n}, or {"reset": true}."""
+    """{"points": [{"cm": n, "gallons": n}, ...], "low_gallons": n,
+    "capacity": n}, or {"reset": true}. Capacity is what a full tank holds; it defaults to
+    the most water measured."""
     data = request.get_json(silent=True)
     data = data if isinstance(data, dict) else {}
     if data.get("reset") is True:
         water.clear_calibration()
         return jsonify(_calibration())
     try:
-        water.save_calibration(data.get("points"), data.get("low_gallons"))
+        water.save_calibration(data.get("points"), data.get("low_gallons"), data.get("capacity"))
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     logger.info("Water level calibrated")

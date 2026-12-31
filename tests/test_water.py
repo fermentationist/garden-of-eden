@@ -81,20 +81,39 @@ class CalibrationTestCase(unittest.TestCase):
     def test_refuses_what_cannot_be_right(self):
         p = lambda cm, gallons: {"cm": cm, "gallons": gallons}  # noqa: E731
         for points, reason in (
-            ([p(10, 1)], "2 to 30"),
+            ([], "1 to 30"),
             ([p(10, 0), p(10.1, 1)], "smaller as water is added"),  # the sensor didn't notice
             ([p(10, 0), p(12, 1)], "smaller as water is added"),
             ([p(10, 1), p(8, 1)], "same amount"),
             ([p("x", 0), p(8, 1)], "number"),
             ([p(True, 0), p(8, 1)], "number"),
             ([p(float("nan"), 0), p(8, 1)], "must be"),
-            ("no", "2 to 30"),
+            ("no", "1 to 30"),
         ):
             with self.assertRaisesRegex(ValueError, reason):
                 water.save_calibration(points, 0)
         with self.assertRaises(ValueError):
             water.save_calibration(POINTS, 9)
         self.assertIsNone(water.load_calibration())
+
+    def test_one_known_level_shifts_the_typical_tank(self):
+        # A typical tank would call 10 cm 3.3 gallons; the dipstick says 4.
+        water.save_calibration([{"cm": 10, "gallons": 4}], 1, 5)
+        c = water.load_calibration()
+        for cm, gallons in ((10, 4), (13, 3), (7, 5), (4, 5), (22, 0), (30, 0)):
+            self.assertEqual(water.tank_gallons(cm, c), gallons, cm)
+        self.assertEqual(water.low_water_cm(c), 19)
+
+    def test_full_can_be_more_than_was_measured(self):
+        points = [{"cm": 16, "gallons": 1}, {"cm": 10, "gallons": 3}]
+        water.save_calibration(points, 1, 5)
+        c = water.load_calibration()
+        self.assertEqual((water.tank_capacity(c), water.tank_gallons(7, c)), (5, 4))
+        self.assertEqual(water.tank_gallons(1, c), 5)
+        with self.assertRaisesRegex(ValueError, "a full tank must be 3"):
+            water.save_calibration(points, 1, 2)
+        water.save_calibration(points, 1)
+        self.assertEqual(water.tank_capacity(water.load_calibration()), 3)
 
     def test_a_damaged_file_falls_back_to_the_settings(self):
         for text in ("{", '{"points": 3}', "[]", json.dumps({"points": [], "low_gallons": 1})):

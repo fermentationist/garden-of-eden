@@ -3,10 +3,11 @@
 The distance sensor reports the gap (cm) from the sensor down to the water
 surface, so a *larger* distance means a *lower* tank.
 
-A calibration (made from the app) is a list of measured points, {"cm", "gallons"},
-from pouring in known amounts. Between points the level is interpolated, so the
-tank's walls don't need to be straight. Without one, config's two distances and
-capacity are used.
+A calibration (made from the app) is a list of measured points, {"cm", "gallons"}:
+the sensor's distance at known amounts of water. Between points the level is
+interpolated, so the tank's walls don't need to be straight, and beyond them the
+nearest slope continues. A single point shifts the typical tank from config to match.
+Without a calibration, config's two distances and capacity are used.
 """
 
 import json
@@ -59,8 +60,8 @@ def load_calibration():
     try:
         with open(config.WATER_CALIBRATION_FILE) as fh:
             saved = json.load(fh)
-        points, low = check_calibration(saved["points"], saved["low_gallons"])
-        return {"points": points, "low_gallons": low, "at": saved.get("at")}
+        clean = check_calibration(saved["points"], saved["low_gallons"], saved.get("capacity"))
+        return {**clean, "at": saved.get("at")}
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -68,18 +69,19 @@ def load_calibration():
         return None
 
 
-def check_calibration(points, low_gallons):
-    """Validated points, from least to most water. Raises ValueError with a reason."""
+def check_calibration(points, low_gallons, capacity=None):
+    """A clean calibration, its points from least to most water. Raises ValueError with
+    a reason. ``capacity`` defaults to the most water measured."""
 
     def number(value, low, high, what):
         if isinstance(value, bool) or not isinstance(value, int | float):
             raise ValueError(f"{what} must be a number")
         if not low <= value <= high:
-            raise ValueError(f"{what} must be {low} to {high}")
+            raise ValueError(f"{what} must be {round(low, 2)} to {round(high, 2)}")
         return float(value)
 
-    if not isinstance(points, list) or not 2 <= len(points) <= 30:
-        raise ValueError("a calibration needs 2 to 30 points")
+    if not isinstance(points, list) or not 1 <= len(points) <= 30:
+        raise ValueError("a calibration needs 1 to 30 points")
     clean = []
     for p in points:
         if not isinstance(p, dict):
@@ -96,12 +98,19 @@ def check_calibration(points, low_gallons):
             raise ValueError("two points have the same amount of water")
         if less["cm"] - more["cm"] < MIN_STEP_CM:
             raise ValueError("the sensor's distance must get smaller as water is added")
-    return clean, number(low_gallons, 0, clean[-1]["gallons"], "low_gallons")
+    most = clean[-1]["gallons"]
+    if capacity is None:
+        capacity = most or config.TANK_CAPACITY_GALLONS
+    capacity = number(capacity, max(most, 0.5), MAX_GALLONS, "a full tank")
+    return {
+        "points": clean,
+        "low_gallons": number(low_gallons, 0, capacity, "low_gallons"),
+        "capacity": capacity,
+    }
 
 
-def save_calibration(points, low_gallons):
-    points, low = check_calibration(points, low_gallons)
-    saved = {"points": points, "low_gallons": low, "at": int(time.time())}
+def save_calibration(points, low_gallons, capacity=None):
+    saved = {**check_calibration(points, low_gallons, capacity), "at": int(time.time())}
     write_json_atomic(config.WATER_CALIBRATION_FILE, saved)
     return saved
 
@@ -111,6 +120,16 @@ def clear_calibration():
         os.remove(config.WATER_CALIBRATION_FILE)
     except FileNotFoundError:
         pass
+
+
+def _curve(calibration):
+    """At least two points to interpolate between."""
+    points = calibration["points"]
+    if len(points) > 1:
+        return points
+    only = points[0]
+    per_gallon = (config.WATER_EMPTY_CM - config.WATER_FULL_CM) / config.TANK_CAPACITY_GALLONS
+    return [only, {"cm": only["cm"] - per_gallon, "gallons": only["gallons"] + 1}]
 
 
 def _interpolate(points, value, from_key, to_key):
@@ -130,12 +149,12 @@ def tank_gallons(distance_cm, calibration=None):
         )
     if distance_cm is None:
         return None
-    gallons = _interpolate(calibration["points"], distance_cm, "cm", "gallons")
-    return round(max(0.0, min(tank_capacity(calibration), gallons)), 1)
+    gallons = _interpolate(_curve(calibration), distance_cm, "cm", "gallons")
+    return round(max(0.0, min(calibration["capacity"], gallons)), 1)
 
 
 def tank_capacity(calibration=None):
-    return calibration["points"][-1]["gallons"] if calibration else config.TANK_CAPACITY_GALLONS
+    return calibration["capacity"] if calibration else config.TANK_CAPACITY_GALLONS
 
 
 def low_water_cm(calibration=None):
@@ -143,4 +162,4 @@ def low_water_cm(calibration=None):
     if not calibration:
         return config.WATER_LOW_CM
     low = calibration["low_gallons"]
-    return round(_interpolate(calibration["points"], low, "gallons", "cm"), 2) if low else None
+    return round(_interpolate(_curve(calibration), low, "gallons", "cm"), 2) if low else None
