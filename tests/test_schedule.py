@@ -56,7 +56,7 @@ class BuildCronLinesTestCase(unittest.TestCase):
             }
         }
         lines = sched.build_cron_lines(s)
-        self.assertEqual(len(lines), 4)  # two windows -> two on + two off
+        self.assertEqual(len(lines), 5)  # two windows -> two on, two off, one short fade out
         self.assertTrue(all(" * * 5 " in ln for ln in lines))  # all on Friday
 
     def test_legacy_single_window_migrates_to_every_day(self):
@@ -98,8 +98,14 @@ def lights(**days):
     return {"lights": {"enabled": True, "days": days}}
 
 
-def window(on, off, brightness=70, ramp=0):
-    return {"onTime": on, "offTime": off, "brightness": brightness, "rampMinutes": ramp}
+def window(on, off, brightness=70, fade_in=0, fade_out=0):
+    return {
+        "onTime": on,
+        "offTime": off,
+        "brightness": brightness,
+        "fadeInMinutes": fade_in,
+        "fadeOutMinutes": fade_out,
+    }
 
 
 class LightWindowTestCase(unittest.TestCase):
@@ -120,26 +126,80 @@ class LightWindowTestCase(unittest.TestCase):
 
     def test_sunday_night_wraps_to_monday(self):
         self.assertEqual(
-            self.commands(lights(sun=[window("22:00", "00:10", ramp=20)])),
-            [("0 22 0", "ramp 70 20"), ("50 23 0", "ramp 0 20"), ("10 0 1", "off")],
+            self.commands(lights(sun=[window("22:00", "00:10", fade_in=5, fade_out=20)])),
+            [("0 22 0", "ramp 70 5"), ("50 23 0", "ramp 0 20"), ("10 0 1", "off")],
         )
 
-    def test_back_to_back_windows_do_not_race_an_off(self):
+    def test_fades_apply_only_to_the_start_and_end_of_the_day(self):
+        """Fade settings on the inner edges are ignored: those take one minute."""
+        day = [
+            window("06:00", "12:00", 40, fade_in=30, fade_out=45),
+            window("12:00", "18:00", 90, fade_in=45, fade_out=45),
+            window("18:00", "21:00", 40, fade_in=45, fade_out=20),
+        ]
+        expected = [
+            ("0 6 1", "ramp 40 30"),
+            ("0 12 1", "ramp 90 1"),
+            ("0 18 1", "ramp 40 1"),
+            ("40 20 1", "ramp 0 20"),
+            ("0 21 1", "off"),
+        ]
+        self.assertEqual(self.commands(lights(mon=day)), expected)
+        self.assertEqual(sorted(self.commands(lights(mon=day[::-1]))), sorted(expected))
+
+    def test_gap_between_windows_is_softened(self):
+        day = [window("06:00", "10:00", 40), window("14:00", "20:00", 90)]
         self.assertEqual(
-            self.commands(lights(mon=[window("06:00", "12:00", 40), window("12:00", "20:00", 90)])),
-            [("0 6 1", "40"), ("0 12 1", "90"), ("0 20 1", "off")],
+            self.commands(lights(mon=day)),
+            [
+                ("0 6 1", "40"),
+                ("59 9 1", "ramp 0 1"),
+                ("0 10 1", "off"),
+                ("0 14 1", "ramp 90 1"),
+                ("0 20 1", "off"),
+            ],
         )
 
     def test_window_inside_another_returns_to_the_outer_level(self):
+        """The outer window is both the first to start and the last to end."""
+        day = [window("06:00", "20:00", 50, fade_out=30), window("10:00", "12:00", 90)]
         self.assertEqual(
-            self.commands(lights(mon=[window("06:00", "20:00", 50), window("10:00", "12:00", 90)])),
-            [("0 6 1", "50"), ("0 20 1", "off"), ("0 10 1", "90"), ("0 12 1", "50")],
+            self.commands(lights(mon=day)),
+            [
+                ("0 6 1", "50"),
+                ("30 19 1", "ramp 0 30"),
+                ("0 20 1", "off"),
+                ("0 10 1", "ramp 90 1"),
+                ("0 12 1", "ramp 50 1"),
+            ],
         )
 
-    def test_fade_is_limited_to_half_the_window(self):
+    def test_night_window_meeting_the_next_morning(self):
+        days = {
+            d: [window("07:00", "12:00", 90, 30), window("20:00", "07:00", 40, 0, 30)]
+            for d in sched.DAYS
+        }
+        commands = self.commands(lights(**days))
+        self.assertIn(("0 7 1", "ramp 90 1"), commands)  # still lit: no fade from black
+        self.assertFalse([c for c in commands if c[0].startswith("30 6 ")])
+
+    def test_fades_are_limited_to_the_window(self):
+        def fades(fade_in, fade_out):
+            return self.commands(lights(mon=[window("08:00", "08:30", 70, fade_in, fade_out)]))
+
+        self.assertEqual(fades(60, 0), [("0 8 1", "ramp 70 30"), ("30 8 1", "off")])
         self.assertEqual(
-            self.commands(lights(mon=[window("08:00", "08:30", ramp=60)])),
-            [("0 8 1", "ramp 70 15"), ("15 8 1", "ramp 0 15"), ("30 8 1", "off")],
+            fades(60, 60), [("0 8 1", "ramp 70 15"), ("15 8 1", "ramp 0 15"), ("30 8 1", "off")]
+        )
+        self.assertEqual(
+            fades(5, 60), [("0 8 1", "ramp 70 5"), ("5 8 1", "ramp 0 25"), ("30 8 1", "off")]
+        )
+
+    def test_older_schedules_keep_their_fade(self):
+        old = {"onTime": "06:00", "offTime": "22:00", "brightness": 80, "rampMinutes": 20}
+        self.assertEqual(
+            self.commands(lights(wed=[old])),
+            [("0 6 3", "ramp 80 20"), ("40 21 3", "ramp 0 20"), ("0 22 3", "off")],
         )
 
     def test_level_for_now(self):
@@ -157,10 +217,17 @@ class LightWindowTestCase(unittest.TestCase):
         """Replay the cron entries minute by minute: outside fades, the light must
         always be at the level the schedule describes."""
         s = lights(
-            mon=[window("06:00", "22:00", 70, 15)],
-            tue=[window("06:00", "12:00", 40), window("12:00", "20:00", 90, 20)],
-            fri=[window("20:00", "06:00", 60, 30)],
-            sun=[window("22:30", "00:05", 50, 15)],
+            mon=[window("06:00", "22:00", 70, 15, 60)],
+            tue=[window("06:00", "12:00", 40, 45), window("12:00", "20:00", 90, 0, 20)],
+            wed=[window("06:00", "20:00", 50), window("10:00", "12:00", 90)],
+            thu=[
+                window("06:00", "09:00", 30),
+                window("08:00", "11:00", 60),
+                window("15:00", "16:00"),
+            ],
+            fri=[window("20:00", "06:00", 60, 30, 30)],
+            sat=[window("06:00", "10:00", 80), window("08:00", "10:00", 20)],
+            sun=[window("22:30", "00:05", 50, 15, 15)],
         )
         events, fading = {}, set()
         order = {str(sched.DAY_TO_CRON[d]): i for i, d in enumerate(sched.DAYS)}

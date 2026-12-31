@@ -11,7 +11,8 @@ many light windows and pump runs per day as you like:
 
     {
       "lights": {"enabled": true, "days": {
-        "mon": [{"onTime": "06:00", "offTime": "22:00", "brightness": 70}], ...
+        "mon": [{"onTime": "06:00", "offTime": "22:00", "brightness": 70,
+                 "fadeInMinutes": 15, "fadeOutMinutes": 15}], ...
       }},
       "pump": {"enabled": true, "days": {
         "mon": [{"time": "08:00", "duration": 5}, {"time": "16:00", "duration": 5}], ...
@@ -159,10 +160,25 @@ def is_vacation_active(schedule, today=None):
 WEEK_MINUTES = 7 * 24 * 60
 
 
+# Changes between light windows, and any edge without its own fade setting, are
+# softened over this many minutes.
+TRANSITION_MINUTES = 1
+
+
+def _fade_setting(window, key):
+    """Minutes from ``key``; older schedules had one ``rampMinutes`` for both ends."""
+    return max(0, int(window.get(key, window.get("rampMinutes", 0)) or 0))
+
+
 def _light_windows(schedule):
-    """Every light window of the week as (start, length, brightness, fade), in
-    minutes from Monday 00:00. A window whose off time is at or before its on
-    time ends the next day. Vacation mode's fixed windows replace the normal ones."""
+    """Every light window of the week as (start, length, brightness, fade_in,
+    fade_out), in minutes from Monday 00:00. A window whose off time is at or
+    before its on time ends the next day. Vacation mode's fixed windows replace
+    the normal ones.
+
+    Fades are settings of the day, not of each window: the first window to start
+    uses its ``fadeInMinutes``, the last one to end its ``fadeOutMinutes``. All
+    other edges get TRANSITION_MINUTES."""
     if is_vacation_active(schedule):
         days = {d: VACATION_PROFILE["lights"] for d in DAYS}
     elif schedule["lights"]["enabled"]:
@@ -171,16 +187,29 @@ def _light_windows(schedule):
         return []
     windows = []
     for index, day in enumerate(DAYS):
+        parsed = []
         for window in days[day]:
             on_m, on_h = _hh_mm(window.get("onTime", "08:00"))
             off_m, off_h = _hh_mm(window.get("offTime", "22:00"))
             on, off = on_h * 60 + on_m, off_h * 60 + off_m
             length = (off - on) % (24 * 60)
-            if length == 0:
-                continue  # on and off at the same time: nothing to light
-            # A fade in and a fade out must both fit inside the window.
-            fade = min(int(window.get("rampMinutes", 0) or 0), length // 2)
-            windows.append((index * 24 * 60 + on, length, int(window.get("brightness", 70)), fade))
+            if length:  # same on and off time: nothing to light
+                parsed.append((on, length, window))
+        first = min(parsed, key=lambda p: p[0], default=None)
+        last = max(parsed, key=lambda p: (p[0] + p[1], p[0]), default=None)
+        for entry in parsed:
+            on, length, window = entry
+            fade_in = fade_out = TRANSITION_MINUTES
+            if entry is first:
+                fade_in = _fade_setting(window, "fadeInMinutes")
+            if entry is last:
+                fade_out = _fade_setting(window, "fadeOutMinutes")
+            if fade_in + fade_out > length:  # both must fit inside the window
+                fade_out = min(fade_out, max(length // 2, length - fade_in))
+                fade_in = min(fade_in, length - fade_out)
+            windows.append(
+                (index * 24 * 60 + on, length, int(window.get("brightness", 70)), fade_in, fade_out)
+            )
     return windows
 
 
@@ -189,7 +218,7 @@ def _level_at(windows, minute):
     overlap, the one that started most recently wins."""
     active = [
         ((minute - start) % WEEK_MINUTES, brightness)
-        for start, length, brightness, _ in windows
+        for start, length, brightness, *_ in windows
         if (minute - start) % WEEK_MINUTES < length
     ]
     return min(active)[1] if active else 0
@@ -217,19 +246,32 @@ def _light_cron_lines(windows):
         hour, mins = divmod(minute % (24 * 60), 60)
         return f"{mins} {hour} * * {dow} {LIGHT_CMD} {command} {CRON_MARKER}"
 
+    def to_level(level, fade):
+        return f"ramp {level} {fade}" if fade else f"{level}"
+
     starts = {start for start, *_ in windows}
-    lines = []
-    for start, length, brightness, fade in windows:
+    ends = {}  # windows ending together share one end; the longest fade applies
+    for start, length, _, _, fade_out in windows:
         end = (start + length) % WEEK_MINUTES
-        lines.append(line(start, f"ramp {brightness} {fade}" if fade else f"{brightness}"))
-        if end in starts:
-            continue  # another window takes over at this minute; don't race it
+        ends[end] = max(fade_out, ends.get(end, 0))
+
+    lines, started = [], set()
+    for start, length, _, fade_in, _ in windows:
+        if start not in started:
+            started.add(start)
+            if _level_at(windows, start - 1):  # already lit: move to the new level
+                fade_in = TRANSITION_MINUTES
+            lines.append(line(start, to_level(_level_at(windows, start), fade_in)))
+        end = (start + length) % WEEK_MINUTES
+        fade_out = ends.pop(end, None)
+        if fade_out is None or end in starts:
+            continue  # already handled, or another window takes over at this minute
         after = _level_at(windows, end)
-        if after:
-            lines.append(line(end, f"{after}"))  # back to the window around this one
+        if after:  # back to the window around this one
+            lines.append(line(end, to_level(after, TRANSITION_MINUTES)))
             continue
-        if fade:
-            lines.append(line(end - fade, f"ramp 0 {fade}"))
+        if fade_out:
+            lines.append(line(end - fade_out, f"ramp 0 {fade_out}"))
         lines.append(line(end, "off"))
     return lines
 
