@@ -28,9 +28,9 @@ def _noise(amplitude):
 class FakePWMLED:
     """Mimics gpiozero.PWMLED; remembers its 0..1 value."""
 
-    def __init__(self, pin, pin_factory=None):
+    def __init__(self, pin, pin_factory=None, initial_value=0):
         self.pin = pin
-        self.value = 0.0
+        self.value = initial_value
 
     def close(self):
         self.value = 0.0
