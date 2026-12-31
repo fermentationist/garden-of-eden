@@ -80,21 +80,21 @@ class LightBlueprintTestCase(BaseTestCase):
         self.app.config["TESTING"] = True
         self.client = self.app.test_client()
 
-    @patch("app.sensors.light.routes.light_control.on")
+    @patch("app.sensors.light.routes.controller.turn_on")
     def test_light_turn_on(self, mock_on):
         response = self.client.post(f"{self.BASE_ROUTE}/on")
         self.assertEqual(response.status_code, 200)
         mock_on.assert_called_once()
         self.assertEqual(response.get_json(), {"message": "Light turned on!"})
 
-    @patch("app.sensors.light.routes.light_control.off")
+    @patch("app.sensors.light.routes.controller.set_level")
     def test_light_turn_off(self, mock_off):
         response = self.client.post(f"{self.BASE_ROUTE}/off")
         self.assertEqual(response.status_code, 200)
-        mock_off.assert_called_once()
+        mock_off.assert_called_once_with(0)
         self.assertEqual(response.get_json(), {"message": "Light turned off!"})
 
-    @patch("app.sensors.light.routes.light_control.set_brightness")
+    @patch("app.sensors.light.routes.controller.set_level")
     def test_light_set_brightness(self, mock_set_brightness):
         response = self.client.post(f"{self.BASE_ROUTE}/brightness", json={"value": 75})
         self.assertEqual(response.status_code, 200)

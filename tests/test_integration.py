@@ -45,23 +45,47 @@ class SurfaceSmokeTestCase(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
 
     def test_saving_a_schedule_sets_the_light_now(self):
-        always = {"onTime": "00:00", "offTime": "23:59", "brightness": 65}
-        body = {"lights": {"enabled": True, "days": {d: [always] for d in sched.DAYS}}}
-        light = MagicMock()
+        controller = MagicMock()
         with (
-            patch.object(light_routes, "light_control", light),
-            patch.object(sched, "load_schedule", return_value=sched.normalize_schedule({})),
+            patch.object(light_routes, "controller", controller),
             patch.object(sched, "save_schedule"),
             patch.object(sched, "_read_crontab", return_value=[]),
             patch.object(sched, "_write_crontab"),
-            patch.object(sched, "scheduled_light_level", return_value=65),
-            patch("app.sensors.schedule.routes.state_lib.save_state") as saved,
         ):
-            self.assertEqual(self.client.post("/schedule", json=body).status_code, 200)
-            light.set_brightness.assert_called_once_with(65)
-            saved.assert_called_once_with(light_on=True)
-            light.set_brightness.side_effect = RuntimeError("no pigpiod")
-            self.assertEqual(self.client.post("/schedule", json=body).status_code, 200)
+            self.assertEqual(self.client.post("/schedule", json={}).status_code, 200)
+            controller.sync.assert_called_once_with()
+            controller.sync.side_effect = RuntimeError("no pigpiod")
+            self.assertEqual(self.client.post("/schedule", json={}).status_code, 200)
+
+    def test_light_control_requests(self):
+        controller = MagicMock()
+        for name in ("override", "pause", "resume", "toggle", "sync"):
+            getattr(controller, name).return_value = {"state": name}
+        with (
+            patch.object(light_routes, "controller", controller),
+            patch.object(light_routes, "light_control", MagicMock()),
+        ):
+            post = lambda body: self.client.post("/light/control", json=body)  # noqa: E731
+            body = {"action": "override", "on": False, "minutes": 15}
+            self.assertEqual(post(body).get_json(), {"state": "override"})
+            controller.override.assert_called_with(False, 15)
+            post({"action": "override", "on": True})
+            controller.override.assert_called_with(True, None)
+            post({"action": "pause", "on": True, "level": 40})
+            controller.pause.assert_called_with(True, 40)
+            self.assertEqual(post({"action": "resume"}).get_json(), {"state": "resume"})
+            for bad in (
+                {},
+                [],
+                {"action": "start"},
+                {"action": "override"},
+                {"action": "override", "on": "no"},
+                {"action": "override", "on": True, "minutes": 0},
+                {"action": "override", "on": True, "minutes": True},
+                {"action": "override", "on": True, "minutes": 1.5},
+                {"action": "pause", "on": True, "level": 0},
+            ):
+                self.assertEqual(post(bad).status_code, 400, bad)
 
 
 if __name__ == "__main__":

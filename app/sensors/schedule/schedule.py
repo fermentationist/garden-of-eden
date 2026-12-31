@@ -24,6 +24,7 @@ to this shape on load, so existing saved schedules and clients keep working.
 """
 
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -235,58 +236,96 @@ def scheduled_light_level(schedule=None, now=None):
     return _level_at(_light_windows(schedule), minute)
 
 
-def light_level_after_change(old, new, now=None):
-    """What to set the light to when schedule ``old`` is replaced by ``new``, or
-    None to leave it alone. Cron only acts at the start and end of a window, so
-    without this a change made during the day would do nothing until the next one.
-    If the lighting itself didn't change, a manual setting is respected."""
-    old, new = normalize_schedule(old), normalize_schedule(new)
-    if _light_windows(old) == _light_windows(new):
-        return None
-    level = scheduled_light_level(new, now)
-    if level is None:  # no longer scheduled: end what the old schedule had started
-        return 0 if scheduled_light_level(old, now) else None
-    return level
-
-
-def _light_cron_lines(windows):
-    """Cron entries for the light. The light is off AT the off time: a fade out
-    runs in the minutes before it, and a plain "off" follows as a backstop in
-    case the fade was interrupted."""
-
-    def line(minute, command):
-        minute %= WEEK_MINUTES
-        dow = DAY_TO_CRON[DAYS[minute // (24 * 60)]]
-        hour, mins = divmod(minute % (24 * 60), 60)
-        return f"{mins} {hour} * * {dow} {LIGHT_CMD} {command} {CRON_MARKER}"
-
-    def to_level(level, fade):
-        return f"ramp {level} {fade}" if fade else f"{level}"
-
+def _light_events(windows):
+    """Every light change of the week as (minute, level, fade): from ``minute`` on,
+    move to ``level`` over ``fade`` minutes. A fade out ends at the off time."""
     starts = {start for start, *_ in windows}
     ends = {}  # windows ending together share one end; the longest fade applies
     for start, length, _, _, fade_out in windows:
         end = (start + length) % WEEK_MINUTES
         ends[end] = max(fade_out, ends.get(end, 0))
 
-    lines, started = [], set()
+    events, started = [], set()
     for start, length, _, fade_in, _ in windows:
         if start not in started:
             started.add(start)
             if _level_at(windows, start - 1):  # already lit: move to the new level
                 fade_in = TRANSITION_MINUTES
-            lines.append(line(start, to_level(_level_at(windows, start), fade_in)))
+            events.append((start, _level_at(windows, start), fade_in))
         end = (start + length) % WEEK_MINUTES
         fade_out = ends.pop(end, None)
         if fade_out is None or end in starts:
             continue  # already handled, or another window takes over at this minute
         after = _level_at(windows, end)
         if after:  # back to the window around this one
-            lines.append(line(end, to_level(after, TRANSITION_MINUTES)))
-            continue
-        if fade_out:
-            lines.append(line(end - fade_out, f"ramp 0 {fade_out}"))
-        lines.append(line(end, "off"))
+            events.append((end, after, TRANSITION_MINUTES))
+        else:
+            events.append(((end - fade_out) % WEEK_MINUTES, 0, fade_out))
+    return sorted(events)
+
+
+def _week_minute(now):
+    return now.weekday() * 24 * 60 + now.hour * 60 + now.minute + now.second / 60
+
+
+def faded_light_level(schedule, now):
+    """The scheduled brightness at this moment, including fades."""
+    events = _light_events(_light_windows(normalize_schedule(schedule)))
+    if not events:
+        return 0
+    minute = _week_minute(now)
+    past = [e for e in events if e[0] <= minute]
+    # Oldest first, ending with the event that applies now; the first only supplies
+    # the level the week's changes start from.
+    order = events[len(past) :] + past
+    level = order[0][1]
+    for event, following in zip(order, order[1:] + [None], strict=True):
+        start, target, fade = event
+        end = minute if following is None else following[0]
+        elapsed = (end - start) % WEEK_MINUTES
+        if fade and elapsed < fade:
+            level += (target - level) * elapsed / fade
+        else:
+            level = target
+    return level
+
+
+def next_light_change(schedule, now):
+    """When the scheduled level next changes, as (datetime, new level); None if never.
+    Fades don't count: it's the on, off or level-change time itself."""
+    windows = _light_windows(normalize_schedule(schedule))
+    minute = int(_week_minute(now))
+    edges = {e % WEEK_MINUTES for start, length, *_ in windows for e in (start, start + length)}
+    ahead = [
+        ((edge - minute - 1) % WEEK_MINUTES + 1, _level_at(windows, edge))
+        for edge in edges
+        if _level_at(windows, edge) != _level_at(windows, edge - 1)
+    ]
+    if not ahead:
+        return None
+    delta, level = min(ahead)
+    return now.replace(second=0, microsecond=0) + datetime.timedelta(minutes=delta), level
+
+
+def light_fingerprint(schedule):
+    """Changes when the lighting does, and not with, say, the watering."""
+    return hashlib.sha256(
+        repr(sorted(_light_windows(normalize_schedule(schedule)))).encode()
+    ).hexdigest()[:16]
+
+
+def _light_cron_lines(windows):
+    """Cron entries for the light. The light controller does the work; these make it
+    look once every change is complete, and carry the level to set directly if the
+    controller isn't running."""
+    settled = {
+        (start + fade) % WEEK_MINUTES: level for start, level, fade in _light_events(windows)
+    }
+    lines = []
+    for minute, level in sorted(settled.items()):
+        dow = DAY_TO_CRON[DAYS[minute // (24 * 60)]]
+        hour, mins = divmod(minute % (24 * 60), 60)
+        lines.append(f"{mins} {hour} * * {dow} {LIGHT_CMD} sync {level} {CRON_MARKER}")
     return lines
 
 

@@ -64,6 +64,10 @@ class Light:
         logging.info("Turning light off")
         self.led.value = 0
 
+    def level(self):
+        """Current brightness (0-100), without logging: read every few seconds."""
+        return self.led.value * 100
+
     def set_brightness(self, brightness_percentage):
         """
         Wrapper function around set_duty_cycle. Provides more intuitive function name.

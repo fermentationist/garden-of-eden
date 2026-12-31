@@ -4,6 +4,7 @@ import signal
 import subprocess
 import sys
 import threading
+import urllib.request
 from datetime import datetime
 from threading import Timer
 
@@ -33,7 +34,6 @@ from config import (
     BROKER,
     BUTTON_PIN,
     CAMERA_RESOLUTION,
-    DEFAULT_BRIGHTNESS,
     IDENTIFIER,
     IMAGE_INTERVAL_SECONDS,
     KEEP_ALIVE_INTERVAL,
@@ -84,6 +84,9 @@ pin_factory = get_pin_factory()
 pump = pump_control
 light = light_control
 distance_sensor = distance_control
+
+# garden-api, which owns the light
+LIGHT_API = "http://127.0.0.1:5000"
 
 # default on brightness
 brightness = 50
@@ -149,19 +152,33 @@ def _cancel_pump_safety():
 
 
 # Button press callbacks
-def toggle_light():
+def request_light(path, body, fallback=None):
+    """Ask garden-api, which owns the light (app/sensors/light/controller.py), and
+    publish the result. If it isn't running, set the light here instead."""
     global light_state
-    # Ask the pin, not our own flag: the schedule and the web app also switch it.
-    light_state = not light.get_brightness() > 0
-    if light_state:
-        logger.info("Toggling Light ON")
-        light.set_duty_cycle(sched_lib.scheduled_light_level() or brightness or DEFAULT_BRIGHTNESS)
-        client.publish(BASE_TOPIC + "/light/state", "ON")
-    else:
-        logger.info("Toggling Light OFF")
-        light.off()
-        client.publish(BASE_TOPIC + "/light/state", "OFF")
-    state_lib.save_state(light_on=light_state, brightness=brightness)
+    try:
+        request = urllib.request.Request(
+            LIGHT_API + path,
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=10):
+            pass
+        level = light.get_brightness()
+    except OSError as exc:
+        logger.error("garden-api did not take the light request: %s", exc)
+        if fallback is None:
+            return
+        light.set_duty_cycle(fallback)
+        level = fallback
+    light_state = level > 0
+    client.publish(BASE_TOPIC + "/light/state", "ON" if light_state else "OFF")
+
+
+def toggle_light():
+    logger.info("Button: toggling the light")
+    lit = light.get_brightness() > 0
+    request_light("/light/control", {"action": "toggle"}, 0 if lit else brightness)
 
 
 def toggle_pump():
@@ -782,19 +799,12 @@ def publish_schedule_state(client):
 def _apply_schedule(client, schedule):
     """Persist + rewrite crontab (tolerating a missing crontab), bring the light in
     line with the new schedule, then republish."""
-    global light_state
-    before = sched_lib.load_schedule()
     try:
         sched_lib.apply_schedule(schedule)
     except (FileNotFoundError, subprocess.CalledProcessError) as exc:
         # crontab missing/unavailable (e.g. off-Pi) — schedule is still saved.
         logger.warning("Schedule saved but crontab not applied: %s", exc)
-    level = sched_lib.light_level_after_change(before, schedule)
-    if level is not None:
-        light.set_duty_cycle(level)
-        light_state = level > 0
-        state_lib.save_state(light_on=light_state)
-        client.publish(BASE_TOPIC + "/light/state", "ON" if light_state else "OFF")
+    request_light("/light/control", {"action": "sync"})
     publish_schedule_state(client)
 
 
@@ -892,15 +902,13 @@ def on_message(client, userdata, msg):
         # === Light Logic ===
         elif topic_suffix == "light/command":
             if payload.upper() == "ON":
-                light.set_duty_cycle(brightness)
-                client.publish(BASE_TOPIC + "/light/state", "ON")
+                request_light("/light/on", {}, brightness)
             elif payload.upper() == "OFF":
-                light.off()
-                client.publish(BASE_TOPIC + "/light/state", "OFF")
+                request_light("/light/off", {}, 0)
 
         elif topic_suffix == "light/brightness/set" and payload.isdigit():
-            brightness = int(payload)
-            light.set_duty_cycle(brightness)
+            brightness = max(0, min(100, int(payload)))
+            request_light("/light/brightness", {"value": brightness}, brightness)
             client.publish(BASE_TOPIC + "/light/brightness/state", str(brightness))
 
         # === Water Level ===
@@ -1114,19 +1122,14 @@ def restore_once(client):
 
 
 def restore_actuator_state(client):
-    """After a restart or power cut, set the light to what the schedule says for
-    now; without a light schedule, restore its last state. Also restores the pump (#3)."""
-    global light_state, pump_state, brightness, speed
+    """After a restart or power cut, restore the pump (#3) and report the light, which
+    garden-api restores by itself."""
+    global pump_state, brightness, speed
     saved = state_lib.load_state()
     brightness = saved.get("brightness", brightness)
     speed = saved.get("speed", speed)
     try:
-        level = sched_lib.scheduled_light_level()
-        if level is None:
-            level = brightness if saved.get("light_on") else 0
-        light_state = level > 0
-        light.set_duty_cycle(level)
-        client.publish(BASE_TOPIC + "/light/state", "ON" if light_state else "OFF")
+        request_light("/light/control", {"action": "sync"})
         if saved.get("pump_on"):
             pump_state = True
             pump.set_speed(speed)
@@ -1164,8 +1167,7 @@ def graceful_shutdown(signum, frame):
     logger.info("Received signal %s; shutting down gracefully", signum)
     try:
         pump.off()
-        pump.close()
-        light.close()
+        pump.close()  # not the light: garden-api owns it
     except Exception as exc:
         logger.error("Error during graceful shutdown: %s", exc)
     sys.exit(0)

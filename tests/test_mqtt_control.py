@@ -5,6 +5,7 @@ state / schedule toggles and echo the new state back. crontab writes are stubbed
 so nothing touches the host, and the state files live in a temp dir.
 """
 
+import json
 import os
 import tempfile
 import unittest
@@ -43,6 +44,9 @@ class MqttControlTestCase(unittest.TestCase):
         self.mqtt.sched_lib._read_crontab = lambda: []
         self.mqtt.sched_lib._write_crontab = lambda lines: None
         self.client = FakeClient()
+        p = patch.object(self.mqtt, "request_light")  # needs garden-api
+        p.start()
+        self.addCleanup(p.stop)
 
     def send(self, suffix, payload):
         self.mqtt.on_message(self.client, None, FakeMsg(f"{self.base}/{suffix}", payload))
@@ -156,42 +160,40 @@ class LightStateTestCase(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def scheduled(self, level):
-        p = patch.object(self.mqtt.sched_lib, "scheduled_light_level", return_value=level)
-        p.start()
+    def api(self, **kwargs):
+        p = patch.object(self.mqtt.urllib.request, "urlopen", **kwargs)
         self.addCleanup(p.stop)
+        return p.start()
 
-    def test_button_turns_off_a_light_the_schedule_turned_on(self):
-        self.scheduled(70)
-        self.mqtt.light_state = False  # what the service last did itself
+    def sent(self, urlopen):
+        return [
+            (c.args[0].full_url.split(":5000")[1], json.loads(c.args[0].data))
+            for c in urlopen.call_args_list
+        ]
+
+    def test_button_asks_the_controller(self):
+        urlopen = self.api()
         self.light.get_brightness.return_value = 70
         self.mqtt.toggle_light()
-        self.light.off.assert_called_once()
+        self.assertEqual(self.sent(urlopen), [("/light/control", {"action": "toggle"})])
         self.light.set_duty_cycle.assert_not_called()
 
-    def test_button_turns_on_at_the_scheduled_level(self):
-        self.scheduled(70)
-        self.light.get_brightness.return_value = 0
-        self.mqtt.toggle_light()
-        self.light.set_duty_cycle.assert_called_once_with(70)
-
-    def test_restart_follows_the_schedule_not_the_last_manual_setting(self):
-        saved = {"light_on": True, "brightness": 15, "pump_on": False, "speed": 100}
-        for level in (0, 70):
+    def test_button_still_works_without_garden_api(self):
+        self.api(side_effect=OSError("refused"))
+        for lit, expected in ((70, 0), (0, self.mqtt.brightness)):
             self.light.reset_mock()
-            with (
-                patch.object(self.mqtt.state_lib, "load_state", return_value=saved),
-                patch.object(self.mqtt.sched_lib, "scheduled_light_level", return_value=level),
-            ):
-                self.mqtt.restore_actuator_state(FakeClient())
-            self.light.set_duty_cycle.assert_called_once_with(level)
+            self.light.get_brightness.return_value = lit
+            self.mqtt.toggle_light()
+            self.light.set_duty_cycle.assert_called_once_with(expected)
 
-    def test_restart_without_a_schedule_restores_the_last_setting(self):
+    def test_restart_restores_the_pump_and_leaves_the_light_to_the_controller(self):
+        urlopen = self.api()
+        self.light.get_brightness.return_value = 0
         saved = {"light_on": True, "brightness": 15, "pump_on": False, "speed": 100}
-        self.scheduled(None)
         with patch.object(self.mqtt.state_lib, "load_state", return_value=saved):
             self.mqtt.restore_actuator_state(FakeClient())
-        self.light.set_duty_cycle.assert_called_once_with(15)
+        self.assertEqual(self.sent(urlopen), [("/light/control", {"action": "sync"})])
+        self.light.set_duty_cycle.assert_not_called()
 
     def test_broker_reconnect_does_not_override_manual_changes(self):
         with (

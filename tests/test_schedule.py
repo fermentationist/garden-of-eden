@@ -16,32 +16,16 @@ class BuildCronLinesTestCase(unittest.TestCase):
         lines = sched.build_cron_lines(s)
         self.assertEqual(len(lines), 2)
         # Monday -> cron day-of-week 1; light.sh takes positional args.
-        self.assertIn("30 8 * * 1 /usr/local/bin/light 60", lines[0])
-        self.assertIn("15 22 * * 1 /usr/local/bin/light off", lines[1])
+        self.assertIn("30 8 * * 1 /usr/local/bin/light sync 60", lines[0])
+        self.assertIn("15 22 * * 1 /usr/local/bin/light sync 0", lines[1])
         self.assertTrue(all(sched.CRON_MARKER in ln for ln in lines))
 
-    def test_light_ramp_emits_ramp_commands(self):
-        s = {
-            "lights": {
-                "enabled": True,
-                "days": {
-                    "mon": [
-                        {
-                            "onTime": "06:00",
-                            "offTime": "22:00",
-                            "brightness": 70,
-                            "rampMinutes": 30,
-                        }
-                    ]
-                },
-            }
-        }
+    def test_cron_checks_the_light_when_a_fade_is_complete(self):
+        s = lights(mon=[window("06:00", "22:00", 70, fade_in=30, fade_out=30)])
         lines = sched.build_cron_lines(s)
-        self.assertEqual(len(lines), 3)
-        self.assertIn("0 6 * * 1 /usr/local/bin/light ramp 70 30", lines[0])
-        # The fade out ends at the off time, with a plain off as a backstop.
-        self.assertIn("30 21 * * 1 /usr/local/bin/light ramp 0 30", lines[1])
-        self.assertIn("0 22 * * 1 /usr/local/bin/light off", lines[2])
+        self.assertEqual(len(lines), 2)
+        self.assertIn("30 6 * * 1 /usr/local/bin/light sync 70", lines[0])
+        self.assertIn("0 22 * * 1 /usr/local/bin/light sync 0", lines[1])
 
     def test_multiple_entries_per_day(self):
         s = {
@@ -56,7 +40,7 @@ class BuildCronLinesTestCase(unittest.TestCase):
             }
         }
         lines = sched.build_cron_lines(s)
-        self.assertEqual(len(lines), 5)  # two windows -> two on, two off, one short fade out
+        self.assertEqual(len(lines), 4)  # two windows -> two on, two off
         self.assertTrue(all(" * * 5 " in ln for ln in lines))  # all on Friday
 
     def test_legacy_single_window_migrates_to_every_day(self):
@@ -110,12 +94,15 @@ def window(on, off, brightness=70, fade_in=0, fade_out=0):
 
 class LightWindowTestCase(unittest.TestCase):
     def commands(self, schedule):
-        """[(minute hour dow, command)] for readability."""
+        """[(minute hour dow, change)] in week order, for readability."""
         out = []
-        for ln in sched.build_cron_lines(schedule):
-            m, h, _, _, dow, rest = ln.split(" ", 5)
-            command = rest.replace("/usr/local/bin/light ", "").replace(f" {sched.CRON_MARKER}", "")
-            out.append((f"{m} {h} {dow}", command))
+        for minute, level, fade in sched._light_events(
+            sched._light_windows(sched.normalize_schedule(schedule))
+        ):
+            dow = sched.DAY_TO_CRON[sched.DAYS[minute // 1440]]
+            hour, mins = divmod(minute % 1440, 60)
+            change = f"ramp {level} {fade}" if fade else (str(level) if level else "off")
+            out.append((f"{mins} {hour} {dow}", change))
         return out
 
     def test_window_past_midnight_goes_off_the_next_day(self):
@@ -127,7 +114,7 @@ class LightWindowTestCase(unittest.TestCase):
     def test_sunday_night_wraps_to_monday(self):
         self.assertEqual(
             self.commands(lights(sun=[window("22:00", "00:10", fade_in=5, fade_out=20)])),
-            [("0 22 0", "ramp 70 5"), ("50 23 0", "ramp 0 20"), ("10 0 1", "off")],
+            [("0 22 0", "ramp 70 5"), ("50 23 0", "ramp 0 20")],
         )
 
     def test_fades_apply_only_to_the_start_and_end_of_the_day(self):
@@ -142,7 +129,6 @@ class LightWindowTestCase(unittest.TestCase):
             ("0 12 1", "ramp 90 1"),
             ("0 18 1", "ramp 40 1"),
             ("40 20 1", "ramp 0 20"),
-            ("0 21 1", "off"),
         ]
         self.assertEqual(self.commands(lights(mon=day)), expected)
         self.assertEqual(sorted(self.commands(lights(mon=day[::-1]))), sorted(expected))
@@ -154,7 +140,6 @@ class LightWindowTestCase(unittest.TestCase):
             [
                 ("0 6 1", "40"),
                 ("59 9 1", "ramp 0 1"),
-                ("0 10 1", "off"),
                 ("0 14 1", "ramp 90 1"),
                 ("0 20 1", "off"),
             ],
@@ -167,10 +152,9 @@ class LightWindowTestCase(unittest.TestCase):
             self.commands(lights(mon=day)),
             [
                 ("0 6 1", "50"),
-                ("30 19 1", "ramp 0 30"),
-                ("0 20 1", "off"),
                 ("0 10 1", "ramp 90 1"),
                 ("0 12 1", "ramp 50 1"),
+                ("30 19 1", "ramp 0 30"),
             ],
         )
 
@@ -188,18 +172,14 @@ class LightWindowTestCase(unittest.TestCase):
             return self.commands(lights(mon=[window("08:00", "08:30", 70, fade_in, fade_out)]))
 
         self.assertEqual(fades(60, 0), [("0 8 1", "ramp 70 30"), ("30 8 1", "off")])
-        self.assertEqual(
-            fades(60, 60), [("0 8 1", "ramp 70 15"), ("15 8 1", "ramp 0 15"), ("30 8 1", "off")]
-        )
-        self.assertEqual(
-            fades(5, 60), [("0 8 1", "ramp 70 5"), ("5 8 1", "ramp 0 25"), ("30 8 1", "off")]
-        )
+        self.assertEqual(fades(60, 60), [("0 8 1", "ramp 70 15"), ("15 8 1", "ramp 0 15")])
+        self.assertEqual(fades(5, 60), [("0 8 1", "ramp 70 5"), ("5 8 1", "ramp 0 25")])
 
     def test_older_schedules_keep_their_fade(self):
         old = {"onTime": "06:00", "offTime": "22:00", "brightness": 80, "rampMinutes": 20}
         self.assertEqual(
             self.commands(lights(wed=[old])),
-            [("0 6 3", "ramp 80 20"), ("40 21 3", "ramp 0 20"), ("0 22 3", "off")],
+            [("0 6 3", "ramp 80 20"), ("40 21 3", "ramp 0 20")],
         )
 
     def test_level_for_now(self):
@@ -248,43 +228,42 @@ class LightWindowTestCase(unittest.TestCase):
                 continue
             now = datetime.datetime(2026, 12, 28) + datetime.timedelta(minutes=minute % 10080)
             self.assertEqual(actual, sched.scheduled_light_level(s, now), now)
+            self.assertEqual(sched.faded_light_level(s, now), actual, now)
 
+    def test_level_during_fades(self):
+        s = lights(
+            mon=[window("06:00", "12:00", 40, fade_in=20), window("12:00", "20:00", 100, 0, 30)]
+        )
 
-class LightAfterChangeTestCase(unittest.TestCase):
-    """Saving a schedule takes effect now, not at its next on or off time."""
+        def level(hour, minute, second=0):
+            now = datetime.datetime(2026, 12, 28, hour, minute, second)
+            return round(sched.faded_light_level(s, now), 1)
 
-    NOON = datetime.datetime(2026, 12, 31, 12, 0)  # a Thursday
+        self.assertEqual([level(5, 59), level(6, 0), level(6, 10), level(6, 20)], [0, 0, 20, 40])
+        self.assertEqual([level(11, 59), level(12, 0, 30), level(12, 1)], [40, 70, 100])
+        self.assertEqual([level(19, 30), level(19, 45), level(20, 0)], [100, 50, 0])
 
-    def lights(self, on="06:00", off="22:00", brightness=70, enabled=True, days=sched.DAYS):
-        window = {"onTime": on, "offTime": off, "brightness": brightness}
-        return {"lights": {"enabled": enabled, "days": {d: [window] for d in days}}}
+    def test_a_fade_overtaken_by_the_next_change_continues_from_where_it_was(self):
+        s = lights(mon=[window("06:00", "09:00", 80, fade_in=60), window("06:30", "09:00", 20)])
+        now = datetime.datetime(2026, 12, 28, 6, 30)
+        self.assertEqual(sched.faded_light_level(s, now), 40)
 
-    def after(self, old, new):
-        return sched.light_level_after_change(old, new, self.NOON)
-
-    def test_a_window_that_already_started_turns_the_light_on(self):
-        self.assertEqual(self.after({}, self.lights()), 70)
-        self.assertEqual(self.after(self.lights(days=["mon"]), self.lights()), 70)
-        self.assertEqual(self.after(self.lights(), self.lights(brightness=40)), 40)
-
-    def test_now_outside_every_window_turns_it_off(self):
-        self.assertEqual(self.after(self.lights(), self.lights(on="18:00")), 0)
-        self.assertEqual(self.after(self.lights(), self.lights(days=["mon"])), 0)
-
-    def test_turning_the_light_schedule_off_ends_what_it_started(self):
-        # Its "off" command is gone from cron, so the light would stay on for good.
-        self.assertEqual(self.after(self.lights(), self.lights(enabled=False)), 0)
-
-    def test_a_manual_setting_survives_changes_that_do_not_concern_the_light(self):
-        watering = {"pump": {"enabled": True, "days": {"thu": [{"time": "08:00", "duration": 5}]}}}
-        self.assertIsNone(self.after(self.lights(), {**self.lights(), **watering}))
-        self.assertIsNone(self.after({}, watering))
-        self.assertIsNone(self.after({}, self.lights(enabled=False)))
-
-    def test_vacation_mode_applies_at_once(self):
-        away = {**self.lights(), "vacation": {"enabled": True, "until": None}}
-        self.assertEqual(self.after(self.lights(), away), 50)
-        self.assertEqual(self.after(away, self.lights()), 70)
+    def test_next_change(self):
+        s = lights(
+            mon=[window("06:00", "08:00", 80), window("08:00", "19:00", 100)],
+            tue=[window("06:00", "08:00", 80), window("08:00", "10:00", 80)],
+        )
+        at = datetime.datetime
+        cases = [
+            (at(2026, 12, 28, 5, 0), (at(2026, 12, 28, 6, 0), 80)),
+            (at(2026, 12, 28, 6, 0), (at(2026, 12, 28, 8, 0), 100)),
+            (at(2026, 12, 28, 18, 59, 59), (at(2026, 12, 28, 19, 0), 0)),
+            (at(2026, 12, 29, 6, 30), (at(2026, 12, 29, 10, 0), 0)),  # 80 to 80 is no change
+            (at(2026, 12, 29, 10, 0), (at(2027, 1, 4, 6, 0), 80)),  # next Monday
+        ]
+        for now, expected in cases:
+            self.assertEqual(sched.next_light_change(s, now), expected, now)
+        self.assertIsNone(sched.next_light_change({}, at(2026, 12, 28)))
 
 
 class VacationModeTestCase(unittest.TestCase):
@@ -307,8 +286,8 @@ class VacationModeTestCase(unittest.TestCase):
         }
         lines = sched.build_cron_lines(s)
         joined = "\n".join(lines)
-        self.assertIn("/usr/local/bin/light 50", joined)  # reduced brightness
-        self.assertNotIn("/usr/local/bin/light 70", joined)  # normal overridden
+        self.assertIn("/usr/local/bin/light sync 50", joined)  # reduced brightness
+        self.assertNotIn("/usr/local/bin/light sync 70", joined)  # normal overridden
         self.assertTrue(any("schedule-refresh.sh" in ln for ln in lines))  # nightly expiry
 
     def test_expired_falls_back_to_normal(self):
@@ -321,7 +300,7 @@ class VacationModeTestCase(unittest.TestCase):
         }
         lines = sched.build_cron_lines(s)
         joined = "\n".join(lines)
-        self.assertIn("/usr/local/bin/light 70", joined)
+        self.assertIn("/usr/local/bin/light sync 70", joined)
         self.assertFalse(any("schedule-refresh.sh" in ln for ln in lines))
 
 
