@@ -6,8 +6,11 @@ an unhandled 500 and that the web UI + system endpoints work.
 """
 
 import unittest
+from unittest.mock import MagicMock, patch
 
 from app import create_app
+from app.sensors.light import routes as light_routes
+from app.sensors.schedule import schedule as sched
 
 
 class SurfaceSmokeTestCase(unittest.TestCase):
@@ -40,6 +43,25 @@ class SurfaceSmokeTestCase(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         r = self.client.post("/pump/speed", json={"value": 999})
         self.assertEqual(r.status_code, 400)
+
+    def test_saving_a_schedule_sets_the_light_now(self):
+        always = {"onTime": "00:00", "offTime": "23:59", "brightness": 65}
+        body = {"lights": {"enabled": True, "days": {d: [always] for d in sched.DAYS}}}
+        light = MagicMock()
+        with (
+            patch.object(light_routes, "light_control", light),
+            patch.object(sched, "load_schedule", return_value=sched.normalize_schedule({})),
+            patch.object(sched, "save_schedule"),
+            patch.object(sched, "_read_crontab", return_value=[]),
+            patch.object(sched, "_write_crontab"),
+            patch.object(sched, "scheduled_light_level", return_value=65),
+            patch("app.sensors.schedule.routes.state_lib.save_state") as saved,
+        ):
+            self.assertEqual(self.client.post("/schedule", json=body).status_code, 200)
+            light.set_brightness.assert_called_once_with(65)
+            saved.assert_called_once_with(light_on=True)
+            light.set_brightness.side_effect = RuntimeError("no pigpiod")
+            self.assertEqual(self.client.post("/schedule", json=body).status_code, 200)
 
 
 if __name__ == "__main__":

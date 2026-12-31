@@ -250,6 +250,43 @@ class LightWindowTestCase(unittest.TestCase):
             self.assertEqual(actual, sched.scheduled_light_level(s, now), now)
 
 
+class LightAfterChangeTestCase(unittest.TestCase):
+    """Saving a schedule takes effect now, not at its next on or off time."""
+
+    NOON = datetime.datetime(2026, 12, 31, 12, 0)  # a Thursday
+
+    def lights(self, on="06:00", off="22:00", brightness=70, enabled=True, days=sched.DAYS):
+        window = {"onTime": on, "offTime": off, "brightness": brightness}
+        return {"lights": {"enabled": enabled, "days": {d: [window] for d in days}}}
+
+    def after(self, old, new):
+        return sched.light_level_after_change(old, new, self.NOON)
+
+    def test_a_window_that_already_started_turns_the_light_on(self):
+        self.assertEqual(self.after({}, self.lights()), 70)
+        self.assertEqual(self.after(self.lights(days=["mon"]), self.lights()), 70)
+        self.assertEqual(self.after(self.lights(), self.lights(brightness=40)), 40)
+
+    def test_now_outside_every_window_turns_it_off(self):
+        self.assertEqual(self.after(self.lights(), self.lights(on="18:00")), 0)
+        self.assertEqual(self.after(self.lights(), self.lights(days=["mon"])), 0)
+
+    def test_turning_the_light_schedule_off_ends_what_it_started(self):
+        # Its "off" command is gone from cron, so the light would stay on for good.
+        self.assertEqual(self.after(self.lights(), self.lights(enabled=False)), 0)
+
+    def test_a_manual_setting_survives_changes_that_do_not_concern_the_light(self):
+        watering = {"pump": {"enabled": True, "days": {"thu": [{"time": "08:00", "duration": 5}]}}}
+        self.assertIsNone(self.after(self.lights(), {**self.lights(), **watering}))
+        self.assertIsNone(self.after({}, watering))
+        self.assertIsNone(self.after({}, self.lights(enabled=False)))
+
+    def test_vacation_mode_applies_at_once(self):
+        away = {**self.lights(), "vacation": {"enabled": True, "until": None}}
+        self.assertEqual(self.after(self.lights(), away), 50)
+        self.assertEqual(self.after(away, self.lights()), 70)
+
+
 class VacationModeTestCase(unittest.TestCase):
     def test_is_vacation_active_respects_until(self):
         base = {"vacation": {"enabled": True, "until": "2026-06-30"}}

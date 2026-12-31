@@ -780,12 +780,21 @@ def publish_schedule_state(client):
 
 
 def _apply_schedule(client, schedule):
-    """Persist + rewrite crontab (tolerating a missing crontab), then republish."""
+    """Persist + rewrite crontab (tolerating a missing crontab), bring the light in
+    line with the new schedule, then republish."""
+    global light_state
+    before = sched_lib.load_schedule()
     try:
         sched_lib.apply_schedule(schedule)
     except (FileNotFoundError, subprocess.CalledProcessError) as exc:
         # crontab missing/unavailable (e.g. off-Pi) — schedule is still saved.
         logger.warning("Schedule saved but crontab not applied: %s", exc)
+    level = sched_lib.light_level_after_change(before, schedule)
+    if level is not None:
+        light.set_duty_cycle(level)
+        light_state = level > 0
+        state_lib.save_state(light_on=light_state)
+        client.publish(BASE_TOPIC + "/light/state", "ON" if light_state else "OFF")
     publish_schedule_state(client)
 
 

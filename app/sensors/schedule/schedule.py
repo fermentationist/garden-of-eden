@@ -235,6 +235,20 @@ def scheduled_light_level(schedule=None, now=None):
     return _level_at(_light_windows(schedule), minute)
 
 
+def light_level_after_change(old, new, now=None):
+    """What to set the light to when schedule ``old`` is replaced by ``new``, or
+    None to leave it alone. Cron only acts at the start and end of a window, so
+    without this a change made during the day would do nothing until the next one.
+    If the lighting itself didn't change, a manual setting is respected."""
+    old, new = normalize_schedule(old), normalize_schedule(new)
+    if _light_windows(old) == _light_windows(new):
+        return None
+    level = scheduled_light_level(new, now)
+    if level is None:  # no longer scheduled: end what the old schedule had started
+        return 0 if scheduled_light_level(old, now) else None
+    return level
+
+
 def _light_cron_lines(windows):
     """Cron entries for the light. The light is off AT the off time: a fade out
     runs in the minutes before it, and a plain "off" follows as a backstop in
