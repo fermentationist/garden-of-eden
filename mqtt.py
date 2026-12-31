@@ -33,6 +33,7 @@ from config import (
     BROKER,
     BUTTON_PIN,
     CAMERA_RESOLUTION,
+    DEFAULT_BRIGHTNESS,
     IDENTIFIER,
     IMAGE_INTERVAL_SECONDS,
     KEEP_ALIVE_INTERVAL,
@@ -150,10 +151,11 @@ def _cancel_pump_safety():
 # Button press callbacks
 def toggle_light():
     global light_state
-    light_state = not light_state
+    # Ask the pin, not our own flag: the schedule and the web app also switch it.
+    light_state = not light.get_brightness() > 0
     if light_state:
         logger.info("Toggling Light ON")
-        light.set_duty_cycle(brightness)
+        light.set_duty_cycle(sched_lib.scheduled_light_level() or brightness or DEFAULT_BRIGHTNESS)
         client.publish(BASE_TOPIC + "/light/state", "ON")
     else:
         logger.info("Toggling Light OFF")
@@ -164,7 +166,7 @@ def toggle_light():
 
 def toggle_pump():
     global pump_state
-    pump_state = not pump_state
+    pump_state = not pump.get_speed() > 0
     if pump_state:
         logger.info("Toggling Pump ON")
         pump.set_speed(speed)
@@ -1085,17 +1087,37 @@ def publish_images(client):
         sleep(IMAGE_INTERVAL_SECONDS)
 
 
+_restored = False
+
+
+def restore_once(client):
+    """At service start only. on_connect also fires when the broker reconnects,
+    and restoring then would undo whatever someone just set by hand."""
+    global _restored
+    if _restored:
+        return
+    _restored = True
+    try:
+        sched_lib.refresh()  # recompile crontab, so firmware updates reach saved schedules
+    except Exception as exc:
+        logger.error("Could not re-apply the schedule: %s", exc)
+    restore_actuator_state(client)
+
+
 def restore_actuator_state(client):
-    """Restore light/pump to their last persisted state after a restart (#3)."""
+    """After a restart or power cut, set the light to what the schedule says for
+    now; without a light schedule, restore its last state. Also restores the pump (#3)."""
     global light_state, pump_state, brightness, speed
     saved = state_lib.load_state()
     brightness = saved.get("brightness", brightness)
     speed = saved.get("speed", speed)
     try:
-        if saved.get("light_on"):
-            light_state = True
-            light.set_duty_cycle(brightness)
-            client.publish(BASE_TOPIC + "/light/state", "ON")
+        level = sched_lib.scheduled_light_level()
+        if level is None:
+            level = brightness if saved.get("light_on") else 0
+        light_state = level > 0
+        light.set_duty_cycle(level)
+        client.publish(BASE_TOPIC + "/light/state", "ON" if light_state else "OFF")
         if saved.get("pump_on"):
             pump_state = True
             pump.set_speed(speed)
@@ -1184,10 +1206,10 @@ if __name__ == "__main__":
     grow_thread.daemon = True
     grow_thread.start()
 
-    # Restore last known actuator state after (re)connect.
+    # Set the light/pump once connected (first connection only).
     client.on_connect = lambda c, u, f, rc, properties=None: (
         on_connect(c, u, f, rc, properties),
-        restore_actuator_state(c),
+        restore_once(c),
     )
 
     client.loop_forever()

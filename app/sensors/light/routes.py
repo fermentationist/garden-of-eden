@@ -6,6 +6,7 @@ import config
 from app.lib import state as state_lib
 from app.lib.hardware import get_pin_factory
 from app.lib.lib import check_sensor_guard, parse_level
+from gpio_cli import current_level
 
 from .light import Light as LightControl
 
@@ -18,6 +19,8 @@ try:
         pin=config.LIGHT_PIN,
         frequency=config.LIGHT_FREQUENCY,
         pin_factory=get_pin_factory(),
+        # Keep the light as it is: starting this process must not switch it off.
+        initial_value=current_level(config.LIGHT_PIN),
     )
 except Exception as exc:
     logger.error("Failed to initialize Light: %s", exc)

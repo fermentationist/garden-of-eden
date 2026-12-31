@@ -128,11 +128,13 @@ def ramp_to(light, target, minutes):
     steps = max(1, min(int(total), 60))  # at most ~1 update/sec, capped at 60
     delay = total / steps
     for i in range(1, steps + 1):
-        value = start + (target - start) * i / steps
-        light.set_brightness(int(round(value)))
+        value = int(round(start + (target - start) * i / steps))
+        light.set_brightness(value)
         if i < steps:
             time.sleep(delay)
-    light.set_brightness(target)
+            if abs(light.get_brightness() - value) > 1:
+                logging.info("Light was changed during the fade; leaving it alone")
+                return
 
 
 if __name__ == "__main__":

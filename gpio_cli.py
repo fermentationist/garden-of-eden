@@ -21,7 +21,7 @@ def current_level(pin):
         client = pigpio.pi()
     try:
         return max(0.0, min(1.0, client.get_PWM_dutycycle(pin) / client.get_PWM_range(pin)))
-    except (pigpio.error, AttributeError, ZeroDivisionError):
+    except Exception:  # not PWM (pigpio.error), or no usable pigpiod
         return 0.0
     finally:
         client.stop()

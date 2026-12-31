@@ -156,18 +156,90 @@ def is_vacation_active(schedule, today=None):
         return True
 
 
+WEEK_MINUTES = 7 * 24 * 60
+
+
+def _light_windows(schedule):
+    """Every light window of the week as (start, length, brightness, fade), in
+    minutes from Monday 00:00. A window whose off time is at or before its on
+    time ends the next day. Vacation mode's fixed windows replace the normal ones."""
+    if is_vacation_active(schedule):
+        days = {d: VACATION_PROFILE["lights"] for d in DAYS}
+    elif schedule["lights"]["enabled"]:
+        days = schedule["lights"]["days"]
+    else:
+        return []
+    windows = []
+    for index, day in enumerate(DAYS):
+        for window in days[day]:
+            on_m, on_h = _hh_mm(window.get("onTime", "08:00"))
+            off_m, off_h = _hh_mm(window.get("offTime", "22:00"))
+            on, off = on_h * 60 + on_m, off_h * 60 + off_m
+            length = (off - on) % (24 * 60)
+            if length == 0:
+                continue  # on and off at the same time: nothing to light
+            # A fade in and a fade out must both fit inside the window.
+            fade = min(int(window.get("rampMinutes", 0) or 0), length // 2)
+            windows.append((index * 24 * 60 + on, length, int(window.get("brightness", 70)), fade))
+    return windows
+
+
+def _level_at(windows, minute):
+    """Scheduled brightness at a minute of the week (0 = dark). If windows
+    overlap, the one that started most recently wins."""
+    active = [
+        ((minute - start) % WEEK_MINUTES, brightness)
+        for start, length, brightness, _ in windows
+        if (minute - start) % WEEK_MINUTES < length
+    ]
+    return min(active)[1] if active else 0
+
+
+def scheduled_light_level(schedule=None, now=None):
+    """What the light should be right now according to the schedule (0-100), or
+    None when lights aren't on a schedule. Ignores fades."""
+    schedule = normalize_schedule(schedule) if schedule is not None else load_schedule()
+    if not schedule["lights"]["enabled"] and not is_vacation_active(schedule):
+        return None
+    now = now or datetime.datetime.now()
+    minute = now.weekday() * 24 * 60 + now.hour * 60 + now.minute
+    return _level_at(_light_windows(schedule), minute)
+
+
+def _light_cron_lines(windows):
+    """Cron entries for the light. The light is off AT the off time: a fade out
+    runs in the minutes before it, and a plain "off" follows as a backstop in
+    case the fade was interrupted."""
+
+    def line(minute, command):
+        minute %= WEEK_MINUTES
+        dow = DAY_TO_CRON[DAYS[minute // (24 * 60)]]
+        hour, mins = divmod(minute % (24 * 60), 60)
+        return f"{mins} {hour} * * {dow} {LIGHT_CMD} {command} {CRON_MARKER}"
+
+    starts = {start for start, *_ in windows}
+    lines = []
+    for start, length, brightness, fade in windows:
+        end = (start + length) % WEEK_MINUTES
+        lines.append(line(start, f"ramp {brightness} {fade}" if fade else f"{brightness}"))
+        if end in starts:
+            continue  # another window takes over at this minute; don't race it
+        after = _level_at(windows, end)
+        if after:
+            lines.append(line(end, f"{after}"))  # back to the window around this one
+            continue
+        if fade:
+            lines.append(line(end - fade, f"ramp 0 {fade}"))
+        lines.append(line(end, "off"))
+    return lines
+
+
 def _vacation_cron_lines():
     """Minimal keep-alive light/water for every day, plus a nightly refresh so
     vacation mode reverts to the normal schedule once its end date passes."""
-    lines = []
+    lines = _light_cron_lines(_light_windows({"vacation": {"enabled": True, "until": None}}))
     for day in DAYS:
         dow = DAY_TO_CRON[day]
-        for window in VACATION_PROFILE["lights"]:
-            on_m, on_h = _hh_mm(window["onTime"])
-            off_m, off_h = _hh_mm(window["offTime"])
-            brightness = int(window["brightness"])
-            lines.append(f"{on_m} {on_h} * * {dow} {LIGHT_CMD} {brightness} {CRON_MARKER}")
-            lines.append(f"{off_m} {off_h} * * {dow} {LIGHT_CMD} off {CRON_MARKER}")
         for run in VACATION_PROFILE["pump"]:
             run_m, run_h = _hh_mm(run["time"])
             seconds = _pump_seconds(run["duration"])
@@ -184,27 +256,7 @@ def build_cron_lines(schedule):
     if is_vacation_active(schedule):
         return _vacation_cron_lines()
 
-    lines = []
-
-    lights = schedule["lights"]
-    if lights["enabled"]:
-        for day in DAYS:
-            dow = DAY_TO_CRON[day]
-            for window in lights["days"][day]:
-                brightness = int(window.get("brightness", 70))
-                ramp = int(window.get("rampMinutes", 0) or 0)
-                on_m, on_h = _hh_mm(window.get("onTime", "08:00"))
-                off_m, off_h = _hh_mm(window.get("offTime", "22:00"))
-                # light.sh takes positional args: `light <brightness|off>`, or
-                # `light ramp <brightness> <minutes>` for a sunrise/sunset fade.
-                if ramp > 0:
-                    on_cmd = f"{LIGHT_CMD} ramp {brightness} {ramp}"
-                    off_cmd = f"{LIGHT_CMD} ramp 0 {ramp}"
-                else:
-                    on_cmd = f"{LIGHT_CMD} {brightness}"
-                    off_cmd = f"{LIGHT_CMD} off"
-                lines.append(f"{on_m} {on_h} * * {dow} {on_cmd} {CRON_MARKER}")
-                lines.append(f"{off_m} {off_h} * * {dow} {off_cmd} {CRON_MARKER}")
+    lines = _light_cron_lines(_light_windows(schedule))
 
     pump = schedule["pump"]
     if pump["enabled"]:

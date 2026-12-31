@@ -8,6 +8,7 @@ so nothing touches the host, and the state files live in a temp dir.
 import os
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 
 class FakeClient:
@@ -136,6 +137,72 @@ class MqttControlTestCase(unittest.TestCase):
         self.send("grow/stage/set", "harvest")
         self.send("grow/start/set", "PRESS")
         self.assertEqual(self.mqtt.grow_lib.load_state()["stage"], "germination")
+
+
+class LightStateTestCase(unittest.TestCase):
+    """The button and restarts must follow the real light and the schedule."""
+
+    def setUp(self):
+        import mqtt
+
+        self.mqtt = mqtt
+        self.light = MagicMock()
+        self.pump = MagicMock()
+        for name, value in (("light", self.light), ("pump", self.pump), ("client", FakeClient())):
+            p = patch.object(mqtt, name, value, create=True)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.object(mqtt.state_lib, "save_state")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def scheduled(self, level):
+        p = patch.object(self.mqtt.sched_lib, "scheduled_light_level", return_value=level)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_button_turns_off_a_light_the_schedule_turned_on(self):
+        self.scheduled(70)
+        self.mqtt.light_state = False  # what the service last did itself
+        self.light.get_brightness.return_value = 70
+        self.mqtt.toggle_light()
+        self.light.off.assert_called_once()
+        self.light.set_duty_cycle.assert_not_called()
+
+    def test_button_turns_on_at_the_scheduled_level(self):
+        self.scheduled(70)
+        self.light.get_brightness.return_value = 0
+        self.mqtt.toggle_light()
+        self.light.set_duty_cycle.assert_called_once_with(70)
+
+    def test_restart_follows_the_schedule_not_the_last_manual_setting(self):
+        saved = {"light_on": True, "brightness": 15, "pump_on": False, "speed": 100}
+        for level in (0, 70):
+            self.light.reset_mock()
+            with (
+                patch.object(self.mqtt.state_lib, "load_state", return_value=saved),
+                patch.object(self.mqtt.sched_lib, "scheduled_light_level", return_value=level),
+            ):
+                self.mqtt.restore_actuator_state(FakeClient())
+            self.light.set_duty_cycle.assert_called_once_with(level)
+
+    def test_restart_without_a_schedule_restores_the_last_setting(self):
+        saved = {"light_on": True, "brightness": 15, "pump_on": False, "speed": 100}
+        self.scheduled(None)
+        with patch.object(self.mqtt.state_lib, "load_state", return_value=saved):
+            self.mqtt.restore_actuator_state(FakeClient())
+        self.light.set_duty_cycle.assert_called_once_with(15)
+
+    def test_broker_reconnect_does_not_override_manual_changes(self):
+        with (
+            patch.object(self.mqtt, "_restored", False),
+            patch.object(self.mqtt.sched_lib, "refresh") as refresh,
+            patch.object(self.mqtt, "restore_actuator_state") as restore,
+        ):
+            self.mqtt.restore_once(FakeClient())
+            self.mqtt.restore_once(FakeClient())
+            restore.assert_called_once()
+            refresh.assert_called_once()
 
 
 if __name__ == "__main__":
