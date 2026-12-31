@@ -24,7 +24,9 @@ fi
 
 # Restart services if installed.
 for svc in mqtt.service garden-api.service; do
-    if systemctl list-unit-files | grep -q "^${svc}"; then
+    # Not `list-unit-files | grep -q`: with pipefail, grep quitting early makes that
+    # fail at random, and the old code would silently keep running.
+    if systemctl cat "$svc" >/dev/null 2>&1; then
         sudo systemctl restart "$svc"
         echo "Restarted $svc"
     fi
