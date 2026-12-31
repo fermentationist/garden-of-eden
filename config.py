@@ -125,6 +125,11 @@ WATER_FULL_CM = _get_float("WATER_FULL_CM", 5)
 WATER_EMPTY_CM = _get_float("WATER_EMPTY_CM", 20)
 TANK_CAPACITY_GALLONS = _get_float("TANK_CAPACITY_GALLONS", 5)
 
+# Written by the app's guided calibration; replaces the four settings above.
+WATER_CALIBRATION_FILE = os.path.expanduser(
+    os.getenv("WATER_CALIBRATION_FILE", "~/.garden_water_calibration.json")
+)
+
 # How often (seconds) the MQTT service re-reads the tank and refreshes the
 # low-water alert. Kept short so a transient false alarm self-clears quickly.
 WATER_CHECK_SECONDS = _get_int("WATER_CHECK_SECONDS", 180)

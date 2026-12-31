@@ -17,9 +17,9 @@ from gpiozero import Button  # Import gpiozero Button
 
 from app.lib import grow as grow_lib
 from app.lib import state as state_lib
+from app.lib import water as water_lib
 from app.lib.hardware import detect_model, get_pin_factory
 from app.lib.logging_config import configure_logging
-from app.lib.water import is_water_low
 from app.sensors.camera import camera as camera_mod
 from app.sensors.distance.distance import MeasurementError
 from app.sensors.distance.routes import distance_control
@@ -306,10 +306,18 @@ def measure_distance_median(samples=5):
 _water_low_streak = 0
 
 
+def low_threshold():
+    """Distance beyond which the tank is low: from the calibration made in the app,
+    or else WATER_LOW_CM. None when the alert is off."""
+    calibration = water_lib.load_calibration()
+    return water_lib.low_water_cm(calibration) if calibration else WATER_LOW_CM or None
+
+
 def evaluate_water_low(client):
     """Read the tank (spike-rejected) and publish a debounced low-water state."""
     global _water_low_streak
-    if WATER_LOW_CM in (None, 0):
+    threshold = low_threshold()
+    if threshold is None:
         _water_low_streak = 0
         client.publish(BASE_TOPIC + "/water/low/state", "OFF", retain=True)
         return None
@@ -319,7 +327,7 @@ def evaluate_water_low(client):
         logger.warning("Skipping water-low update: distance reading failed")
         return None
 
-    if is_water_low(distance, WATER_LOW_CM):
+    if water_lib.is_water_low(distance, threshold):
         _water_low_streak += 1
     else:
         _water_low_streak = 0
@@ -329,7 +337,7 @@ def evaluate_water_low(client):
     logger.info(
         "Water level %.2fcm (threshold %.2fcm) -> low=%s (streak %d)",
         distance,
-        WATER_LOW_CM,
+        threshold,
         low,
         _water_low_streak,
     )
@@ -337,7 +345,7 @@ def evaluate_water_low(client):
 
 
 def publish_water_low_mode(client):
-    if WATER_LOW_CM not in (None, 0):
+    if low_threshold() is not None:
         mode = "Enabled"
     else:
         mode = "Disabled"
@@ -871,11 +879,12 @@ def on_message(client, userdata, msg):
         # === Pump Logic ===
         if topic_suffix == "pump/command":
             if payload.upper() == "ON":
-                if WATER_LOW_CM not in (None, 0):
+                threshold = low_threshold()
+                if threshold is not None:
                     distance = safe_distance_measure()
-                    if distance is not None and distance > WATER_LOW_CM:
+                    if distance is not None and distance > threshold:
                         logger.warning(
-                            f"Water too low ({distance:.2f}cm > {WATER_LOW_CM:.2f}cm), aborting pump"
+                            f"Water too low ({distance:.2f}cm > {threshold:.2f}cm), aborting pump"
                         )
                         flash_lights()
                         client.publish(BASE_TOPIC + "/water/low/state", "ON", retain=True)

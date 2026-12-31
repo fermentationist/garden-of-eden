@@ -1,6 +1,7 @@
 from flask import Blueprint, jsonify
 
 import config
+from app.lib import water
 from app.lib.hardware import detect_model
 
 system_blueprint = Blueprint("system", __name__)
@@ -29,7 +30,7 @@ def get_system():
             "model": model,
             "profile": _profile_for(model),
             "sensor_type": config.SENSOR_TYPE,
-            "water_low_cm": config.WATER_LOW_CM,
+            "water_low_cm": water.low_water_cm(water.load_calibration()),
             "pump_max_run_seconds": config.MAX_PUMP_RUN_SECONDS,
         }
     )

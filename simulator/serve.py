@@ -20,6 +20,8 @@ os.makedirs(_state, exist_ok=True)
 os.environ.setdefault("STATE_FILE", os.path.join(_state, "state.json"))
 os.environ.setdefault("GROW_STATE_FILE", os.path.join(_state, "grow.json"))
 os.environ.setdefault("LIGHT_CONTROL_FILE", os.path.join(_state, "light_control.json"))
+os.environ.setdefault("WATER_CALIBRATION_FILE", os.path.join(_state, "water.json"))
+os.environ.setdefault("SIM_WATER_CM_FILE", os.path.join(_state, "water_cm"))
 os.environ.setdefault("SCHEDULE_FILE", os.path.join(_state, "schedule.json"))
 
 from simulator import fake_hardware  # noqa: E402

@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 os.environ.setdefault("SENSOR_TYPE", "DHT20")
 
 # Never the real state of a Gardyn (or of this computer's home directory).
+os.environ["WATER_CALIBRATION_FILE"] = os.path.join(tempfile.mkdtemp(), "water.json")
 os.environ["LIGHT_CONTROL_FILE"] = os.path.join(tempfile.mkdtemp(), "light_control.json")
 
 from . import _hwstub  # noqa: E402

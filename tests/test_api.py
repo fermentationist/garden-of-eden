@@ -137,7 +137,10 @@ class DistanceBlueprintTestCase(BaseTestCase):
 
         # Asserting that the response JSON contains the mocked distance value
         # plus the derived gallons estimate (55.5cm is past empty -> 0 gallons).
-        self.assertEqual(response.get_json(), {"distance": 55.5, "gallons": 0.0})
+        self.assertEqual(
+            response.get_json(),
+            {"distance": 55.5, "gallons": 0.0, "capacity": 5.0, "calibrated": False},
+        )
 
 
 class PCBTempBlueprintTestCase(BaseTestCase):

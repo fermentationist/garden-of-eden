@@ -38,6 +38,16 @@ class WaterLowTestCase(unittest.TestCase):
         it = iter(values)
         return mock.patch.object(self.mqtt, "safe_distance_measure", side_effect=lambda: next(it))
 
+    def test_calibration_sets_the_threshold(self):
+        calibration = {"points": [{"cm": 20, "gallons": 0}, {"cm": 10, "gallons": 5}]}
+        with mock.patch.object(self.mqtt.water_lib, "load_calibration") as load:
+            load.return_value = {**calibration, "low_gallons": 1}
+            self.assertEqual(self.mqtt.low_threshold(), 18.0)
+            load.return_value = {**calibration, "low_gallons": 0}
+            self.assertIsNone(self.mqtt.low_threshold(), "off, whatever WATER_LOW_CM says")
+            load.return_value = None
+            self.assertEqual(self.mqtt.low_threshold(), 11.0)
+
     def test_single_spike_does_not_trip_alert(self):
         # Four good full-tank reads (5cm) and one spurious spike (99cm): the
         # median is well under threshold, so the tank is NOT reported low.

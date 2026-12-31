@@ -12,6 +12,7 @@ Assistant feel alive:
 """
 
 import math
+import os
 import sys
 import time
 import types
@@ -42,6 +43,10 @@ class FakeDistanceSensor:
 
     @property
     def distance(self):
+        fixed = os.environ.get("SIM_WATER_CM_FILE")  # tests can set the level
+        if fixed and os.path.exists(fixed):
+            with open(fixed) as fh:
+                return float(fh.read()) / 100.0
         # Metres. Oscillate 4..12 cm over a ~2 min period so the low-water
         # alert (default 11 cm) trips and clears for testing.
         t = time.time() - _START

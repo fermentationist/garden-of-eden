@@ -1,6 +1,8 @@
 # distance.py
 
 
+import time
+
 from gpiozero import DistanceSensor
 from gpiozero.pins.pigpio import PiGPIOFactory
 
@@ -60,6 +62,24 @@ class Distance:
             return round(distance, 2)
         except Exception as e:
             raise MeasurementError(f"Measurement failed: {e}")
+
+    def measure_steady(self, samples=15, interval=0.4):
+        """A careful reading for calibration: (median cm, spread cm). The spread is
+        how much the middle half of the readings varied; large means moving water."""
+        readings = []
+        for i in range(samples):
+            if i:
+                time.sleep(interval)
+            try:
+                readings.append(self.measure_once())
+            except MeasurementError:
+                pass
+        if len(readings) < samples / 2:
+            raise MeasurementError("The sensor gave too few readings")
+        readings.sort()
+        quarter = len(readings) // 4
+        middle = readings[quarter : len(readings) - quarter]
+        return round(self.median(readings)[0], 2), round(middle[-1] - middle[0], 2)
 
     def measure(self):
         """
