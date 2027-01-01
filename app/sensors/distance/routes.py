@@ -49,6 +49,7 @@ def _calibration():
         "low_gallons": calibration["low_gallons"] if calibration else None,
         "low_cm": water.low_water_cm(calibration),
         "capacity": water.tank_capacity(calibration),
+        "reserve": water.reserve_gallons(calibration),  # below this the pump isn't started
         "curve": water.curve(calibration),  # what the level is worked out from
         "at": calibration["at"] if calibration else None,
     }

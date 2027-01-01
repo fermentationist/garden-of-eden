@@ -147,14 +147,62 @@ class PumpControllerTestCase(unittest.TestCase):
                 fh.write(text)
             self.assertEqual(self.make().runs(), [])
 
-    def test_keeps_trying_to_stop_the_pump(self):
-        fails = [OSError("busy"), OSError("busy"), None]
-        with (
-            mock.patch.object(self.pump, "off", side_effect=fails) as off,
-            mock.patch("app.sensors.pump.controller.time.sleep"),
-        ):
-            self.c._off()
-            self.assertEqual(off.call_count, 3)
+    # --- a pump that won't stop ---
+    def stuck(self, direct_works=False):
+        """A controller whose pump can't be switched off the normal way."""
+        self.direct = mock.Mock(side_effect=None if direct_works else OSError("no pigpiod"))
+        self.restarted = mock.Mock()
+        self.c = PumpController(
+            self.pump,
+            lambda: self.cm,
+            current=lambda: self.ma,
+            path=self.path,
+            clock=lambda: time.time() + self.offset,
+            tick=0.02,
+            last_resorts=(self.direct, self.restarted),
+        )
+        self.c.start("schedule", 300, 50)
+        broken = mock.patch.object(self.pump, "off", side_effect=OSError("connection lost"))
+        broken.start()
+        return broken
+
+    def test_a_run_is_not_over_until_the_pump_is_off(self):
+        broken = self.stuck()
+        self.offset = 301
+        self.wait(lambda: self.c.status()["state"] == "STUCK")
+        self.assertEqual(self.c.runs(), [], "not recorded as done while it runs")
+        broken.stop()
+        self.wait(lambda: self.c.status()["state"] == "IDLE")
+        self.assertEqual((self.pump.value, self.c.runs()[-1]["result"]), (0, "done"))
+        self.restarted.assert_not_called()
+
+    def test_uses_a_new_connection_when_ours_is_broken(self):
+        self.addCleanup(self.stuck(direct_works=True).stop)
+        self.offset = 301
+        self.wait(lambda: self.c.status()["state"] == "IDLE")
+        self.direct.assert_called_once()
+
+    def test_restarts_the_service_when_nothing_else_works(self):
+        self.addCleanup(self.stuck().stop)
+        self.offset = 301
+        self.wait(lambda: self.c.status()["state"] == "STUCK")
+        self.restarted.assert_not_called()
+        self.offset = 340
+        self.wait(lambda: self.restarted.called)
+
+    def test_a_stop_that_fails_is_kept_up_too(self):
+        broken = self.stuck()
+        self.assertEqual(self.c.stop()["state"], "STUCK")
+        broken.stop()
+        self.wait(lambda: self.c.status()["state"] == "IDLE")
+        self.assertEqual((self.pump.value, self.c.runs()[-1]["result"]), (0, "stopped"))
+
+    def test_also_when_no_run_was_known(self):
+        broken = self.stuck()
+        self.c._run = None
+        self.assertEqual(self.c.stop()["state"], "STUCK")
+        broken.stop()
+        self.wait(lambda: self.c.status()["state"] == "IDLE")
 
 
 class PumpRoutesTestCase(unittest.TestCase):

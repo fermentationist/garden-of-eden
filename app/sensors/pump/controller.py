@@ -2,10 +2,12 @@
 the schedule, the app, the button, MQTT and the ``water`` command only make requests.
 
     IDLE -> WATERING -> IDLE
+                WATERING -> STUCK -> IDLE    it can't be switched off; keeps trying
 
-Every run has an end. Before starting, the tank is checked: an empty one is refused
-(the pump would run dry), unless the caller insists. If the sensor can't say, watering
-goes ahead, because dry roots are worse than a dry pump.
+Every run has an end, and isn't over until the pump is really off. Before starting, the
+tank is checked: an empty one is refused (the pump would run dry), unless the caller
+insists. If the sensor can't say, watering goes ahead, because dry roots are worse than
+a dry pump.
 
 Each run is recorded with its outcome and the current the pump drew, which shows
 whether it really pumped, and over time whether it's wearing out or clogging up.
@@ -13,6 +15,7 @@ whether it really pumped, and over time whether it's wearing out or clogging up.
 
 import json
 import logging
+import os
 import statistics
 import threading
 import time
@@ -26,6 +29,9 @@ logger = logging.getLogger(__name__)
 KEEP_RUNS = 200
 TICK_SECONDS = 2
 SETTLE_SECONDS = 4  # the starting surge says nothing about the pump's health
+# After failing to stop the pump for this long, restart the service: that makes new
+# connections, and the first thing it does is switch the pump off (see reset).
+GIVE_UP_SECONDS = 30
 # Readings beyond this aren't a water surface: no echo, or a broken sensor.
 MAX_PLAUSIBLE_CM = 60
 
@@ -58,14 +64,44 @@ class CurrentMeter:
             return None
 
 
+def direct_off():
+    """Switch the pin off over a new connection to pigpiod, in case ours is broken."""
+    import pigpio
+
+    pi = pigpio.pi(*([config.PIGPIO_HOST, config.PIGPIO_PORT] if config.PIGPIO_HOST else []))
+    try:
+        if not pi.connected:
+            raise OSError("pigpiod can't be reached")
+        pi.write(config.PUMP_PIN, 0)
+    finally:
+        pi.stop()
+
+
+def restart_service():
+    logger.critical("The pump can't be switched off: restarting the service")
+    logging.shutdown()
+    os._exit(1)  # systemd starts it again
+
+
 class PumpController:
-    def __init__(self, pump, read_cm, current=None, path=None, clock=time.time, tick=TICK_SECONDS):
+    def __init__(
+        self,
+        pump,
+        read_cm,
+        current=None,
+        path=None,
+        clock=time.time,
+        tick=TICK_SECONDS,
+        last_resorts=(direct_off, restart_service),
+    ):
         self.pump = pump
         self._read_cm = read_cm
         self._current = current or CurrentMeter()
         self.path = path or config.PUMP_RUNS_FILE
         self._clock = clock
         self._tick = tick
+        self._direct_off, self._restart = last_resorts
+        self._stuck_since = None
         self._lock = threading.RLock()
         self._run = None  # the run in progress
         self._wake = threading.Event()
@@ -121,8 +157,10 @@ class PumpController:
         """Water for ``seconds``. Raises TankEmpty when there's nothing to pump."""
         seconds = max(1, min(int(seconds), config.MAX_PUMP_RUN_SECONDS))
         with self._lock:
-            if self._run:  # already watering: until the later of the two ends
+            if self._run:  # already running: until the later of the two ends
                 run = self._run
+                run.pop("_result", None)
+                self._stuck_since = None  # it's meant to run now; stopping starts afresh
                 run["_until"] = max(run["_until"], self._clock() + seconds)
                 run["asked"] = round(run["_until"] - run["_start"])
                 run["speed"] = speed
@@ -143,21 +181,30 @@ class PumpController:
                 self._runs = [*self._runs, {**run, "seconds": 0, "result": "skipped"}][-KEEP_RUNS:]
                 self._save()
                 raise TankEmpty("The tank is empty.")
-            self._run = {**run, "_start": now, "_until": now + seconds, "_ma": []}
             self.pump.set_speed(speed)
-            self._save()
-            self._wake = threading.Event()
             logger.info("Watering for %ss at %s%% (%s)", seconds, speed, source)
-            threading.Thread(
-                target=self._watch, args=(self._run, self._wake), name="pump", daemon=True
-            ).start()
+            self._begin(run, now + seconds)
             return self.status()
+
+    def _begin(self, run, until):
+        self._run = {**run, "_start": self._clock(), "_until": until, "_ma": []}
+        self._save()
+        self._wake = threading.Event()
+        args = (self._run, self._wake)
+        threading.Thread(target=self._watch, args=args, name="pump", daemon=True).start()
 
     def stop(self):
         with self._lock:
-            if self._run:
+            # Always, whatever we think it's doing.
+            if not self._off():
+                if not self._run:  # so that someone keeps trying
+                    now = self._clock()
+                    run = {"at": int(now), "source": "stop", "asked": 0, "speed": 0}
+                    self._begin({**run, "cm": None, "gallons": None}, now)
+                self._run["_result"] = "stopped"
+                self._run["_until"] = min(self._run["_until"], self._clock())
+            elif self._run:
                 self._finish("stopped")
-            self.pump.off()  # always, whatever we think it's doing
             return self.status()
 
     def status(self):
@@ -165,7 +212,7 @@ class PumpController:
             run = self._run
             scheduled = [r for r in self._runs if r.get("source") == "schedule"]
             return {
-                "state": "WATERING" if run else "IDLE",
+                "state": "STUCK" if self._stuck_since else "WATERING" if run else "IDLE",
                 "source": run and run["source"],
                 "speed": run["speed"] if run else 0,
                 "remaining": max(0, round(run["_until"] - self._clock())) if run else None,
@@ -206,25 +253,44 @@ class PumpController:
                     return  # stopped
                 left = run["_until"] - self._clock()
                 if left <= 0:
-                    self._off()
-                    self._finish("done")
-                    return
-                try:
-                    if abs(self.pump.level() - run["speed"]) > 0.5:
-                        self.pump.set_speed(run["speed"])  # another process let go of the pin
-                except Exception as exc:
-                    logger.error("Pump: %s", exc)
-            if self._clock() - run["at"] >= SETTLE_SECONDS:
+                    if self._off():
+                        self._finish(run.get("_result", "done"))
+                        return
+                    wait = self._tick  # not over until it's off
+                else:
+                    wait = max(0.02, min(self._tick, left))
+                    self._keep_running(run)
+            if left > 0 and self._clock() - run["at"] >= SETTLE_SECONDS:
                 ma = self._current()  # outside the lock: takes a moment
                 if ma is not None:
                     run["_ma"].append(ma)
-            wake.wait(max(0.02, min(self._tick, left)))
+            wake.wait(wait)
+
+    def _keep_running(self, run):
+        try:
+            if abs(self.pump.level() - run["speed"]) > 0.5:
+                self.pump.set_speed(run["speed"])  # another process let go of the pin
+        except Exception as exc:
+            logger.error("Pump: %s", exc)
 
     def _off(self):
-        for attempt in range(5):
+        """Switch the pump off; False if that didn't work."""
+        try:
+            self.pump.off()
+            self._stuck_since = None
+            return True
+        except Exception as exc:
+            now = self._clock()
+            if self._stuck_since is None:
+                self._stuck_since = now
+                logger.critical("Could not switch the pump off: %s", exc)
             try:
-                self.pump.off()
-                return
-            except Exception as exc:  # the one thing that must not fail quietly
-                logger.error("Could not stop the pump (attempt %s): %s", attempt + 1, exc)
-                time.sleep(1)
+                self._direct_off()
+                self._stuck_since = None
+                logger.warning("Switched the pump off over a new connection")
+                return True
+            except Exception as other:
+                logger.error("Nor over a new connection: %s", other)
+            if now - self._stuck_since >= GIVE_UP_SECONDS:
+                self._restart()
+            return False

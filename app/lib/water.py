@@ -159,13 +159,17 @@ def tank_gallons(distance_cm, calibration=None, digits=1):
     return round(max(0.0, min(tank_capacity(calibration), gallons)), digits)
 
 
-def is_empty(distance_cm, calibration=None):
-    """Whether pumping would mostly draw air. A tank measured at two or more levels is
-    trusted down to PUMP_RESERVE_GALLONS. Otherwise the level is an estimate, and only
-    clearly empty counts: skipping a watering by mistake would harm the plants."""
+def reserve_gallons(calibration=None):
+    """Water that's left alone. A tank measured at two or more levels is trusted down to
+    PUMP_RESERVE_GALLONS. Otherwise the level is an estimate, and only clearly empty
+    counts: skipping a watering by mistake would harm the plants."""
     exact = calibration is not None and len(calibration["points"]) > 1
-    reserve = config.PUMP_RESERVE_GALLONS if exact else 0
-    return tank_gallons(distance_cm, calibration, digits=3) <= reserve
+    return config.PUMP_RESERVE_GALLONS if exact else 0
+
+
+def is_empty(distance_cm, calibration=None):
+    """Whether pumping would mostly draw air."""
+    return tank_gallons(distance_cm, calibration, digits=3) <= reserve_gallons(calibration)
 
 
 def tank_capacity(calibration=None):
