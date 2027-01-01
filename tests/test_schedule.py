@@ -1,5 +1,6 @@
 import datetime
 import unittest
+from unittest import mock
 
 from app.sensors.schedule import schedule as sched
 
@@ -57,7 +58,7 @@ class BuildCronLinesTestCase(unittest.TestCase):
         s = {"pump": {"enabled": True, "days": {"tue": [{"time": "06:30", "duration": 3}]}}}
         lines = sched.build_cron_lines(s)
         self.assertEqual(len(lines), 1)
-        self.assertIn("30 6 * * 2 /usr/local/bin/water 180", lines[0])
+        self.assertIn("30 6 * * 2 /usr/local/bin/water 180 scheduled", lines[0])
 
     def test_pump_duration_clamped_to_safety_cap(self):
         # 20 minutes requested, but the hard cap is 15 minutes (900s).
@@ -302,6 +303,67 @@ class VacationModeTestCase(unittest.TestCase):
         joined = "\n".join(lines)
         self.assertIn("/usr/local/bin/light sync 70", joined)
         self.assertFalse(any("schedule-refresh.sh" in ln for ln in lines))
+
+
+class VacationPlanTestCase(unittest.TestCase):
+    PLAN = {
+        "lights": {d: [window("08:00", "18:00", 60)] for d in sched.DAYS},
+        "pump": {d: [{"time": "09:00", "duration": 4}] for d in sched.DAYS},
+    }
+
+    def trip(self, **vacation):
+        normal = lights(**{d: [window("06:00", "22:00", 90)] for d in sched.DAYS})
+        normal["pump"] = {"enabled": True, "days": {"mon": [{"time": "07:00", "duration": 5}]}}
+        return {**normal, "vacation": {"enabled": True, "plan": self.PLAN, **vacation}}
+
+    def test_starts_and_ends_on_its_dates(self):
+        s = self.trip(**{"from": "2027-01-10", "until": "2027-01-20"})
+        for day, active in ((9, False), (10, True), (20, True), (21, False)):
+            today = datetime.date(2027, 1, day)
+            self.assertEqual(sched.is_vacation_active(s, today), active, day)
+            self.assertEqual(sched.vacation_over(s, today), day > 20, day)
+        at = datetime.datetime
+        self.assertEqual(sched.scheduled_light_level(s, at(2027, 1, 9, 12)), 90)
+        self.assertEqual(sched.scheduled_light_level(s, at(2027, 1, 10, 12)), 60)
+        self.assertEqual(sched.scheduled_light_level(s, at(2027, 1, 10, 20)), 0)
+
+    def test_uses_the_plan_and_checks_every_night(self):
+        text = "\n".join(sched.build_cron_lines(self.trip()))
+        self.assertIn("0 9 * * 4 /usr/local/bin/water 240 scheduled", text)
+        self.assertNotIn("water 300", text)
+        self.assertIn("schedule-refresh.sh", text)
+
+    def test_before_it_starts_the_normal_schedule_runs(self):
+        text = "\n".join(sched.build_cron_lines(self.trip(**{"from": "2999-01-01"})))
+        self.assertIn("0 7 * * 1 /usr/local/bin/water 300 scheduled", text)
+        self.assertNotIn("water 240", text)
+        self.assertIn("schedule-refresh.sh", text, "to start it on time")
+        over = "\n".join(sched.build_cron_lines(self.trip(until="2020-01-01")))
+        self.assertNotIn("schedule-refresh.sh", over)
+
+    def test_nightly_refresh_keeps_one_that_has_not_started(self):
+        for vacation, kept in (({"from": "2999-01-01"}, True), ({"until": "2020-01-01"}, False)):
+            with (
+                mock.patch.object(sched, "load_schedule", return_value=self.trip(**vacation)),
+                mock.patch.object(sched, "save_schedule") as save,
+                mock.patch.object(sched, "_read_crontab", return_value=[]),
+                mock.patch.object(sched, "_write_crontab"),
+            ):
+                sched.refresh()
+                self.assertEqual(save.call_args[0][0]["vacation"]["enabled"], kept)
+
+    def test_a_bad_plan_is_refused_even_if_it_starts_later(self):
+        bad = self.trip(**{"from": "2999-01-01"})
+        bad["vacation"]["plan"] = {"lights": {"mon": [window("25:00", "26:00")]}, "pump": {}}
+        with mock.patch.object(sched, "save_schedule") as save:
+            with self.assertRaises(ValueError):
+                sched.apply_schedule(bad)
+            save.assert_not_called()
+
+    def test_an_old_style_vacation_still_works(self):
+        s = sched.normalize_schedule({"vacation": {"enabled": True}})
+        self.assertEqual(s["vacation"], {"enabled": True, "until": None})
+        self.assertIn("water 180 scheduled", "\n".join(sched.build_cron_lines(s)))
 
 
 class NormalizeScheduleTestCase(unittest.TestCase):

@@ -29,12 +29,18 @@ class GPIOController:
 
 
 class Pump:
-    def __init__(self, pin=config.PUMP_PIN, frequency=config.PUMP_FREQUENCY, pin_factory=None):
+    def __init__(
+        self,
+        pin=config.PUMP_PIN,
+        frequency=config.PUMP_FREQUENCY,
+        pin_factory=None,
+        initial_value=0,
+    ):
         # pigpiod is running on port 8888
         # Note: for docker: PiGPIOFactory(host='pigpiod', port=8888)
         self.pin = pin
         self.pin_factory = pin_factory if pin_factory else PiGPIOFactory()
-        self.pump = PWMLED(self.pin, pin_factory=self.pin_factory)
+        self.pump = PWMLED(self.pin, pin_factory=self.pin_factory, initial_value=initial_value)
         self.gpio = GPIOController(pin, self.pin_factory)
         self.set_frequency(frequency)
 
@@ -51,6 +57,10 @@ class Pump:
         """
         print("Turning pump off")
         self.pump.value = 0
+
+    def level(self):
+        """Current speed (0-100), without logging: read every few seconds."""
+        return self.pump.value * 100
 
     def set_speed(self, speed_percentage):
         """

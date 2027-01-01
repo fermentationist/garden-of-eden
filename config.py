@@ -130,6 +130,9 @@ WATER_CALIBRATION_FILE = os.path.expanduser(
     os.getenv("WATER_CALIBRATION_FILE", "~/.garden_water_calibration.json")
 )
 
+# At or below this much water the pump isn't started: it would draw air.
+PUMP_RESERVE_GALLONS = _get_float("PUMP_RESERVE_GALLONS", 0.25)
+
 # How often (seconds) the MQTT service re-reads the tank and refreshes the
 # low-water alert. Kept short so a transient false alarm self-clears quickly.
 WATER_CHECK_SECONDS = _get_int("WATER_CHECK_SECONDS", 180)
@@ -176,6 +179,8 @@ GARDEN_API_KEY = os.getenv("GARDEN_API_KEY", "")
 # ---------------------------------------------------------------------------
 STATE_FILE = os.path.expanduser(os.getenv("STATE_FILE", "~/.garden_state.json"))
 SCHEDULE_FILE = os.path.expanduser(os.getenv("SCHEDULE_FILE", "~/.garden_schedule.json"))
+# The latest waterings: how long, whether they worked, and the current drawn.
+PUMP_RUNS_FILE = os.path.expanduser(os.getenv("PUMP_RUNS_FILE", "~/.garden_pump_runs.json"))
 # What the light is held at, and for how long, when it isn't following the schedule.
 LIGHT_CONTROL_FILE = os.path.expanduser(
     os.getenv("LIGHT_CONTROL_FILE", "~/.garden_light_control.json")

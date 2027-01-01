@@ -141,16 +141,31 @@ def _interpolate(points, value, from_key, to_key):
     return a[to_key] + (value - a[from_key]) * (b[to_key] - a[to_key]) / (b[from_key] - a[from_key])
 
 
-def tank_gallons(distance_cm, calibration=None):
+def curve(calibration=None):
+    """At least two points, {"cm", "gallons"}, that describe the tank."""
+    if calibration:
+        return _curve(calibration)
+    return [
+        {"cm": config.WATER_EMPTY_CM, "gallons": 0.0},
+        {"cm": config.WATER_FULL_CM, "gallons": config.TANK_CAPACITY_GALLONS},
+    ]
+
+
+def tank_gallons(distance_cm, calibration=None, digits=1):
     """Gallons at this distance, from the calibration if there is one."""
-    if not calibration:
-        return gallons_remaining(
-            distance_cm, config.WATER_FULL_CM, config.WATER_EMPTY_CM, config.TANK_CAPACITY_GALLONS
-        )
     if distance_cm is None:
         return None
-    gallons = _interpolate(_curve(calibration), distance_cm, "cm", "gallons")
-    return round(max(0.0, min(calibration["capacity"], gallons)), 1)
+    gallons = _interpolate(curve(calibration), distance_cm, "cm", "gallons")
+    return round(max(0.0, min(tank_capacity(calibration), gallons)), digits)
+
+
+def is_empty(distance_cm, calibration=None):
+    """Whether pumping would mostly draw air. A tank measured at two or more levels is
+    trusted down to PUMP_RESERVE_GALLONS. Otherwise the level is an estimate, and only
+    clearly empty counts: skipping a watering by mistake would harm the plants."""
+    exact = calibration is not None and len(calibration["points"]) > 1
+    reserve = config.PUMP_RESERVE_GALLONS if exact else 0
+    return tank_gallons(distance_cm, calibration, digits=3) <= reserve
 
 
 def tank_capacity(calibration=None):

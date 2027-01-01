@@ -1,8 +1,6 @@
 import unittest
 from unittest.mock import patch
 
-from parameterized import parameterized
-
 from app import create_app
 
 
@@ -18,22 +16,6 @@ class BaseTestCase(unittest.TestCase):
 class PumpBlueprintTestCase(BaseTestCase):
 
     BASE_ROUTE = "/pump"
-
-    # Parameterized test for /on and /off routes
-    @parameterized.expand([("/on", "on", "Pump turned on!"), ("/off", "off", "Pump turned off!")])
-    def test_pump_actions(self, route, mock_method, expected_message):
-        with patch(f"app.sensors.pump.routes.pump_control.{mock_method}") as mock_action:
-            response = self.client.post(f"{self.BASE_ROUTE}{route}")
-            self.assertEqual(response.status_code, 200)
-            mock_action.assert_called_once()
-            self.assertEqual(response.get_json(), {"message": expected_message})
-
-    @patch("app.sensors.pump.routes.pump_control.on")
-    def test_pump_turn_on(self, mock_on):
-        response = self.client.post(f"{self.BASE_ROUTE}/on")
-        self.assertEqual(response.status_code, 200)
-        mock_on.assert_called_once()
-        self.assertEqual(response.get_json(), {"message": "Pump turned on!"})
 
     @patch("app.sensors.pump.routes.pump_control.off")
     def test_pump_turn_off(self, mock_off):

@@ -4,6 +4,7 @@ import signal
 import subprocess
 import sys
 import threading
+import urllib.error
 import urllib.request
 from datetime import datetime
 from threading import Timer
@@ -181,20 +182,43 @@ def toggle_light():
     request_light("/light/control", {"action": "toggle"}, 0 if lit else brightness)
 
 
-def toggle_pump():
+def request_pump(run_speed, source="manual"):
+    """Ask garden-api, which owns the pump (app/sensors/pump/controller.py), to run it at
+    ``run_speed`` (0 stops it), and publish the result. False if the tank is empty. If
+    garden-api isn't running, drive the pump here, with our own shut-off."""
     global pump_state
-    pump_state = not pump.get_speed() > 0
-    if pump_state:
-        logger.info("Toggling Pump ON")
-        pump.set_speed(speed)
-        _arm_pump_safety()
-        client.publish(BASE_TOPIC + "/pump/state", "ON")
-    else:
-        logger.info("Toggling Pump OFF")
-        pump.off()
+    try:
+        body = {"seconds": MAX_PUMP_RUN_SECONDS, "speed": run_speed, "source": source}
+        request = urllib.request.Request(
+            LIGHT_API + ("/pump/run" if run_speed else "/pump/off"),
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=10):
+            pass
         _cancel_pump_safety()
-        client.publish(BASE_TOPIC + "/pump/state", "OFF")
-    state_lib.save_state(pump_on=pump_state, speed=speed)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 409:
+            logger.warning("Not watering: the tank is empty")
+            return False
+        logger.error("garden-api refused the pump request: %s", exc)
+        return False
+    except OSError as exc:
+        logger.error("garden-api did not take the pump request: %s", exc)
+        pump.set_speed(run_speed)
+        if run_speed:
+            _arm_pump_safety()
+        else:
+            _cancel_pump_safety()
+    pump_state = run_speed > 0
+    client.publish(BASE_TOPIC + "/pump/state", "ON" if pump_state else "OFF")
+    return True
+
+
+def toggle_pump():
+    logger.info("Button: toggling the pump")
+    if not request_pump(0 if pump.get_speed() > 0 else speed or 100, "button"):
+        flash_lights()  # the only way to say no
 
 
 def handle_button_press():
@@ -879,33 +903,15 @@ def on_message(client, userdata, msg):
         # === Pump Logic ===
         if topic_suffix == "pump/command":
             if payload.upper() == "ON":
-                threshold = low_threshold()
-                if threshold is not None:
-                    distance = safe_distance_measure()
-                    if distance is not None and distance > threshold:
-                        logger.warning(
-                            f"Water too low ({distance:.2f}cm > {threshold:.2f}cm), aborting pump"
-                        )
-                        flash_lights()
-                        client.publish(BASE_TOPIC + "/water/low/state", "ON", retain=True)
-                        return
-                    else:
-                        client.publish(BASE_TOPIC + "/water/low/state", "OFF", retain=True)
-                pump.set_speed(speed)
-                _arm_pump_safety()
-                client.publish(BASE_TOPIC + "/pump/state", "ON")
+                if not request_pump(speed or 100):
+                    flash_lights()
+                    client.publish(BASE_TOPIC + "/water/low/state", "ON", retain=True)
             elif payload.upper() == "OFF":
-                pump.off()
-                _cancel_pump_safety()
-                client.publish(BASE_TOPIC + "/pump/state", "OFF")
+                request_pump(0)
 
         elif topic_suffix == "pump/speed/set" and payload.isdigit():
-            speed = int(payload)
-            pump.set_speed(speed)
-            if speed > 0:
-                _arm_pump_safety()
-            else:
-                _cancel_pump_safety()
+            speed = max(0, min(100, int(payload)))
+            request_pump(speed)
             client.publish(BASE_TOPIC + "/pump/speed/state", str(speed))
 
         # === Light Logic ===
@@ -1131,19 +1137,14 @@ def restore_once(client):
 
 
 def restore_actuator_state(client):
-    """After a restart or power cut, restore the pump (#3) and report the light, which
-    garden-api restores by itself."""
-    global pump_state, brightness, speed
+    """After a restart, report the light, which garden-api restores by itself. A watering
+    that was cut off is not continued: nobody knows how long ago that was."""
+    global brightness, speed
     saved = state_lib.load_state()
     brightness = saved.get("brightness", brightness)
     speed = saved.get("speed", speed)
     try:
         request_light("/light/control", {"action": "sync"})
-        if saved.get("pump_on"):
-            pump_state = True
-            pump.set_speed(speed)
-            _arm_pump_safety()
-            client.publish(BASE_TOPIC + "/pump/state", "ON")
         logger.info("Restored actuator state: %s", saved)
     except Exception as exc:
         logger.error("Failed to restore actuator state: %s", exc)
@@ -1175,8 +1176,8 @@ def graceful_shutdown(signum, frame):
     """Turn the pump off and release pigpio cleanly on SIGTERM/SIGINT (#3)."""
     logger.info("Received signal %s; shutting down gracefully", signum)
     try:
-        pump.off()
-        pump.close()  # not the light: garden-api owns it
+        if _pump_off_timer is not None:  # running it ourselves, without garden-api
+            pump.off()
     except Exception as exc:
         logger.error("Error during graceful shutdown: %s", exc)
     sys.exit(0)

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 
 # Script to control Gardyn water pump
-# Usage: water <seconds|on|off>
+# Usage: water <seconds|on|off>          from cron: water <seconds> scheduled
+# garden-api runs the pump: it checks the tank first and records the watering. This waits
+# until it's done. Without garden-api, the pump is driven directly, as a fallback.
 # "on" defaults to 300 seconds (5 minutes). The valid range is 1 to
 # MAX_PUMP_RUN_SECONDS from the repo .env (default 900, 15 minutes), the same
 # cap the REST API, MQTT service and schedule compiler enforce.
@@ -34,8 +36,14 @@ if [[ -z "${TIME_MAX}" && -f "${GOE_PATH}/.env" ]]; then
 fi
 readonly TIME_MAX="${TIME_MAX:-900}"
 
+readonly API="${LIGHT_API:-http://127.0.0.1:5000}"
+request() { # <path> <json>: prints the HTTP status, 000 if garden-api can't be reached
+    curl -sS -m 30 -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -d "$2" "${API}$1" 2>/dev/null || true
+}
+
 # Turn off water pump
 turn_off_water() {
+    [[ "$(request /pump/off '{}')" == 200 ]] && return
     "${GOE_PATH}/venv/bin/python" "${GOE_PATH}/app/sensors/pump/pump.py" --off
 }
 
@@ -46,11 +54,29 @@ turn_on_water() {
 
 # Function to water for a specified time, then turn off
 water_for_time() {
-    local time="$1"
-	echo "Watering for ${time} seconds."
-    turn_on_water
+    local time="$1" source="$2" status
+    status=$(request /pump/run "{\"seconds\": ${time}, \"speed\": ${SPEED}, \"source\": \"${source}\"}")
+    case "${status}" in
+        200)
+            echo "Watering for ${time} seconds."
+            ;;
+        409)
+            echo "Not watering: the tank is empty."
+            trap - EXIT # nothing of ours to switch off
+            return
+            ;;
+        *)
+            echo "Watering for ${time} seconds, without garden-api (${status})."
+            turn_on_water
+            ;;
+    esac
     sleep "${time}"
-    # turn_off_water # turn off will be caught by the exit trap.
+    if [[ "${status}" == 200 ]]; then
+        # garden-api stops the pump itself. Only step in if it has died meanwhile.
+        sleep 3
+        curl -fsS -m 20 "${API}/pump/control" >/dev/null 2>&1 && trap - EXIT
+    fi
+    # Otherwise the exit trap turns it off.
 }
 
 # Function to handle exit signals, ensuring the water pump is turned off
@@ -78,7 +104,8 @@ main() {
         exit 1
     fi
 
-    local time
+    local time source=command
+    [[ "${2:-}" == scheduled ]] && source=schedule
 
     case "$1" in
         off)
@@ -100,9 +127,9 @@ main() {
 
     # Validate that the input time is within range
     if [[ "${time}" -ge "${TIME_MIN}" && "${time}" -le "${TIME_MAX}" ]]; then
-        water_for_time "${time}"
+        water_for_time "${time}" "${source}"
     elif [[ "${WATER_BY_DEFAULT}" == true ]]; then
-        water_for_time "${TIME_DEFAULT}"
+        water_for_time "${TIME_DEFAULT}" "${source}"
     else
         echo "ERROR: Input must be between ${TIME_MIN} and ${TIME_MAX} seconds"
         usage

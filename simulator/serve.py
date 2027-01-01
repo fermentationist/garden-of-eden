@@ -19,6 +19,7 @@ _state = os.path.join(os.path.dirname(__file__), ".sim")
 os.makedirs(_state, exist_ok=True)
 os.environ.setdefault("STATE_FILE", os.path.join(_state, "state.json"))
 os.environ.setdefault("GROW_STATE_FILE", os.path.join(_state, "grow.json"))
+os.environ.setdefault("PUMP_RUNS_FILE", os.path.join(_state, "pump_runs.json"))
 os.environ.setdefault("LIGHT_CONTROL_FILE", os.path.join(_state, "light_control.json"))
 os.environ.setdefault("WATER_CALIBRATION_FILE", os.path.join(_state, "water.json"))
 os.environ.setdefault("SIM_WATER_CM_FILE", os.path.join(_state, "water_cm"))
@@ -32,6 +33,7 @@ from app import create_app  # noqa: E402
 from app.lib.logging_config import configure_logging  # noqa: E402
 from app.sensors.camera import camera as _camera  # noqa: E402
 from app.sensors.light import routes as light_routes  # noqa: E402
+from app.sensors.pump import routes as pump_routes  # noqa: E402
 from app.sensors.schedule import schedule as _schedule  # noqa: E402
 
 # Never touch the host's real crontab in simulation — schedules are still saved
@@ -59,6 +61,7 @@ _camera.capture = _fake_capture
 configure_logging()
 app = create_app()
 light_routes.controller.start()
+pump_routes.controller.reset()
 
 if __name__ == "__main__":
     print("Garden of Eden simulator (web + REST) on http://localhost:5000/")

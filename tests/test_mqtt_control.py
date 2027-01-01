@@ -9,6 +9,7 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import MagicMock, patch
 
 
@@ -186,14 +187,40 @@ class LightStateTestCase(unittest.TestCase):
             self.mqtt.toggle_light()
             self.light.set_duty_cycle.assert_called_once_with(expected)
 
-    def test_restart_restores_the_pump_and_leaves_the_light_to_the_controller(self):
+    def test_restart_leaves_the_light_and_pump_to_their_controllers(self):
         urlopen = self.api()
         self.light.get_brightness.return_value = 0
-        saved = {"light_on": True, "brightness": 15, "pump_on": False, "speed": 100}
+        saved = {"light_on": True, "brightness": 15, "pump_on": True, "speed": 100}
         with patch.object(self.mqtt.state_lib, "load_state", return_value=saved):
             self.mqtt.restore_actuator_state(FakeClient())
         self.assertEqual(self.sent(urlopen), [("/light/control", {"action": "sync"})])
         self.light.set_duty_cycle.assert_not_called()
+        self.pump.set_speed.assert_not_called()
+
+    def test_button_asks_for_the_pump_and_flashes_when_the_tank_is_empty(self):
+        urlopen = self.api()
+        self.pump.get_speed.return_value = 0
+        with patch.object(self.mqtt, "flash_lights") as flash:
+            self.mqtt.toggle_pump()
+            flash.assert_not_called()
+            path, body = self.sent(urlopen)[0]
+            self.assertEqual((path, body["source"]), ("/pump/run", "button"))
+            urlopen.side_effect = urllib.error.HTTPError("u", 409, "empty", {}, None)
+            self.mqtt.toggle_pump()
+            flash.assert_called_once()
+            self.pump.set_speed.assert_not_called()
+            self.pump.get_speed.return_value = 50
+            urlopen.side_effect = None
+            self.mqtt.toggle_pump()
+            self.assertEqual(self.sent(urlopen)[-1][0], "/pump/off")
+
+    def test_pump_without_garden_api_gets_its_own_shut_off(self):
+        self.api(side_effect=OSError("refused"))
+        self.pump.get_speed.return_value = 0
+        with patch.object(self.mqtt, "_arm_pump_safety") as arm:
+            self.mqtt.toggle_pump()
+            self.pump.set_speed.assert_called_once()
+            arm.assert_called_once()
 
     def test_broker_reconnect_does_not_override_manual_changes(self):
         with (

@@ -102,6 +102,15 @@ def normalize_schedule(schedule):
         pump_days = {d: [dict(r) for r in runs] for d in DAYS}
 
     vacation = dict(schedule.get("vacation") or {})
+    plan = vacation.get("plan")
+    if isinstance(plan, dict):  # a whole reduced schedule, by weekday
+        plan = {
+            kind: {
+                d: [dict(e) for e in ((plan.get(kind) or {}).get(d) or []) if isinstance(e, dict)]
+                for d in DAYS
+            }
+            for kind in ("lights", "pump")
+        }
 
     return {
         "lights": {"enabled": bool(lights.get("enabled")), "days": light_days},
@@ -109,6 +118,9 @@ def normalize_schedule(schedule):
         "vacation": {
             "enabled": bool(vacation.get("enabled")),
             "until": vacation.get("until") or None,
+            # Only when used, so older clients see what they expect.
+            **({"from": vacation["from"]} if vacation.get("from") else {}),
+            **({"plan": plan} if plan else {}),
         },
     }
 
@@ -144,18 +156,37 @@ def _pump_seconds(duration_minutes):
 
 
 def is_vacation_active(schedule, today=None):
-    """True when Vacation mode is on and not past its end date (``until``)."""
+    """True when Vacation mode is on, has started (``from``) and isn't past its end
+    date (``until``)."""
     vacation = schedule.get("vacation") or {}
     if not vacation.get("enabled"):
         return False
-    until = vacation.get("until")
-    if not until:
-        return True  # no end date -> active until manually turned off
     today = today or datetime.date.today()
+
+    def day(key):
+        try:
+            return datetime.date.fromisoformat(vacation.get(key) or "")
+        except ValueError:
+            return None  # not set: no limit on that side
+
+    start, end = day("from"), day("until")
+    return (start is None or today >= start) and (end is None or today <= end)
+
+
+def vacation_over(schedule, today=None):
+    """Past its end date, rather than just not started yet."""
+    vacation = schedule.get("vacation") or {}
     try:
-        return today <= datetime.date.fromisoformat(until)
+        end = datetime.date.fromisoformat(vacation.get("until") or "")
     except ValueError:
-        return True
+        return False
+    return (today or datetime.date.today()) > end
+
+
+def vacation_days(schedule, kind):
+    """What runs on each weekday during the vacation: its plan, or the fixed profile."""
+    plan = (schedule.get("vacation") or {}).get("plan")
+    return plan[kind] if plan else {d: VACATION_PROFILE[kind] for d in DAYS}
 
 
 WEEK_MINUTES = 7 * 24 * 60
@@ -171,7 +202,7 @@ def _fade_setting(window, key):
     return max(0, int(window.get(key, window.get("rampMinutes", 0)) or 0))
 
 
-def _light_windows(schedule):
+def _light_windows(schedule, today=None):
     """Every light window of the week as (start, length, brightness, fade_in,
     fade_out), in minutes from Monday 00:00. A window whose off time is at or
     before its on time ends the next day. Vacation mode's fixed windows replace
@@ -180,8 +211,8 @@ def _light_windows(schedule):
     Fades are settings of the day, not of each window: the first window to start
     uses its ``fadeInMinutes``, the last one to end its ``fadeOutMinutes``. All
     other edges get TRANSITION_MINUTES."""
-    if is_vacation_active(schedule):
-        days = {d: VACATION_PROFILE["lights"] for d in DAYS}
+    if is_vacation_active(schedule, today):
+        days = vacation_days(schedule, "lights")
     elif schedule["lights"]["enabled"]:
         days = schedule["lights"]["days"]
     else:
@@ -229,11 +260,11 @@ def scheduled_light_level(schedule=None, now=None):
     """What the light should be right now according to the schedule (0-100), or
     None when lights aren't on a schedule. Ignores fades."""
     schedule = normalize_schedule(schedule) if schedule is not None else load_schedule()
-    if not schedule["lights"]["enabled"] and not is_vacation_active(schedule):
-        return None
     now = now or datetime.datetime.now()
+    if not schedule["lights"]["enabled"] and not is_vacation_active(schedule, now.date()):
+        return None
     minute = now.weekday() * 24 * 60 + now.hour * 60 + now.minute
-    return _level_at(_light_windows(schedule), minute)
+    return _level_at(_light_windows(schedule, now.date()), minute)
 
 
 def _light_events(windows):
@@ -270,7 +301,7 @@ def _week_minute(now):
 
 def faded_light_level(schedule, now):
     """The scheduled brightness at this moment, including fades."""
-    events = _light_events(_light_windows(normalize_schedule(schedule)))
+    events = _light_events(_light_windows(normalize_schedule(schedule), now.date()))
     if not events:
         return 0
     minute = _week_minute(now)
@@ -293,7 +324,7 @@ def faded_light_level(schedule, now):
 def next_light_change(schedule, now):
     """When the scheduled level next changes, as (datetime, new level); None if never.
     Fades don't count: it's the on, off or level-change time itself."""
-    windows = _light_windows(normalize_schedule(schedule))
+    windows = _light_windows(normalize_schedule(schedule), now.date())
     minute = int(_week_minute(now))
     edges = {e % WEEK_MINUTES for start, length, *_ in windows for e in (start, start + length)}
     ahead = [
@@ -329,39 +360,25 @@ def _light_cron_lines(windows):
     return lines
 
 
-def _vacation_cron_lines():
-    """Minimal keep-alive light/water for every day, plus a nightly refresh so
-    vacation mode reverts to the normal schedule once its end date passes."""
-    lines = _light_cron_lines(_light_windows({"vacation": {"enabled": True, "until": None}}))
-    for day in DAYS:
-        dow = DAY_TO_CRON[day]
-        for run in VACATION_PROFILE["pump"]:
-            run_m, run_h = _hh_mm(run["time"])
-            seconds = _pump_seconds(run["duration"])
-            lines.append(f"{run_m} {run_h} * * {dow} {WATER_CMD} {seconds} {CRON_MARKER}")
-    lines.append(f"2 0 * * * {REFRESH_CMD} {CRON_MARKER}")
-    return lines
-
-
 def build_cron_lines(schedule):
     """Compile a (normalized) schedule dict into a list of marked crontab lines."""
     schedule = normalize_schedule(schedule)
-
-    # Vacation mode overrides the normal schedule with a reduced keep-alive one.
-    if is_vacation_active(schedule):
-        return _vacation_cron_lines()
-
+    away = is_vacation_active(schedule)
     lines = _light_cron_lines(_light_windows(schedule))
 
-    pump = schedule["pump"]
-    if pump["enabled"]:
+    if away or schedule["pump"]["enabled"]:
+        days = vacation_days(schedule, "pump") if away else schedule["pump"]["days"]
         for day in DAYS:
             dow = DAY_TO_CRON[day]
-            for run in pump["days"][day]:
+            for run in days[day]:
                 run_m, run_h = _hh_mm(run.get("time", "12:00"))
                 seconds = _pump_seconds(run.get("duration", 5))
-                lines.append(f"{run_m} {run_h} * * {dow} {WATER_CMD} {seconds} {CRON_MARKER}")
-
+                lines.append(
+                    f"{run_m} {run_h} * * {dow} {WATER_CMD} {seconds} scheduled {CRON_MARKER}"
+                )
+    if schedule["vacation"]["enabled"] and not vacation_over(schedule):
+        # Just after midnight: start or end the vacation when its dates say so.
+        lines.append(f"2 0 * * * {REFRESH_CMD} {CRON_MARKER}")
     return lines
 
 
@@ -382,6 +399,10 @@ def apply_schedule(schedule):
     # Validate/compile first so a bad schedule never touches crontab.
     schedule = normalize_schedule(schedule)
     cron_lines = build_cron_lines(schedule)
+    if schedule["vacation"].get("plan"):  # also one that only starts later
+        build_cron_lines(
+            {**schedule, "vacation": {**schedule["vacation"], "from": None, "until": None}}
+        )
     save_schedule(schedule)
 
     existing = [ln for ln in _read_crontab() if CRON_MARKER not in ln]
@@ -396,7 +417,7 @@ def refresh():
     schedule."""
     schedule = load_schedule()
     vacation = schedule.get("vacation") or {}
-    if vacation.get("enabled") and not is_vacation_active(schedule):
+    if vacation.get("enabled") and vacation_over(schedule):
         vacation["enabled"] = False
         schedule["vacation"] = vacation
         logger.info("Vacation mode expired; reverting to the normal schedule")
